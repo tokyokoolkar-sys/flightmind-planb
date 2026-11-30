@@ -172,7 +172,7 @@ Before dispatching Work Order 1 to Opus, Haiku-Lead must lock down these 4 param
 - **Category:** CAT021 v2.4. CAT027 is not used.
 - **Stack:** Cargo workspace. `flightmind-core` (pure Rust lib and CLI) plus a Tauri v2 desktop shell with a TypeScript UI.
 - **Scale:** Tier 2, up to 2 GB (about 10M records), streaming ingest, 500 MB RAM ceiling.
-- **License:** `MIT OR Apache-2.0`. Kool has not separately confirmed this choice.
+- **License:** Apache-2.0 (Kool, this session). Replaces the earlier `MIT OR Apache-2.0` proposal.
 - **Live output and mutation:** both in scope (Kool, this session). The LLM risk still needs a design.
 - **Crate versions checked on crates.io (2026-12-01):**
   - `etherparse` latest 0.21.1 (MIT OR Apache-2.0).
