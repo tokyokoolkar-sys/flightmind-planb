@@ -1734,4 +1734,128 @@ mod tests {
             Some("value could not be compared exactly (i128 overflow)")
         );
     }
+
+    /// A CAT021 record worked out by hand from the vendored spec JSON
+    /// (`specs/asterix-specs/cat021-2.4.json` and `ref021-1.4.json`), not from the decoder.
+    ///
+    /// FSPEC. Present FRNs: 1 I010, 2 I040, 6 I130, 11 I080, 29 I170, 48 RE. Each octet holds
+    /// 7 presence bits, the first at 0x80, and FX in bit 0x01.
+    ///   octet 1 (FRN 1-7):   FRN 1, 2, 6 -> 0x80|0x40|0x04 = 0xC4, FX set -> 0xC5
+    ///   octet 2 (FRN 8-14):  FRN 11 is the 4th bit -> 0x10, FX set -> 0x11
+    ///   octet 3 (FRN 15-21): none, FX set -> 0x01
+    ///   octet 4 (FRN 22-28): none, FX set -> 0x01
+    ///   octet 5 (FRN 29-35): FRN 29 is the 1st bit -> 0x80, FX set -> 0x81
+    ///   octet 6 (FRN 36-42): none, FX set -> 0x01
+    ///   octet 7 (FRN 43-49): FRN 48 is the 6th bit -> 0x04, FX clear
+    ///
+    /// I010 (Group of SAC and SIC, 8 bits each). SAC = 0x35, SIC = 0x0C. Bytes: 35 0C.
+    ///
+    /// I040 (Extended: three 7-bit groups, each followed by an FX bit). Group 1: ATP = 000
+    /// (24-bit ICAO address), ARC = 01 (100 ft), RC = 0, RAB = 1, so 0000101 with FX 1 -> 0x0B.
+    /// Group 2: DCR = 1, GBS = 0, SIM = 0, TST = 0, SAA = 1, CL = 10 (No information), so
+    /// 1000110 with FX 0 -> 0x8C. Two groups are present, which is one extension. Bytes: 0B 8C.
+    ///
+    /// I130 (Group of LAT and LON, 24 bits each, signed, lsb 180/2^23 degrees).
+    /// LAT raw 0x100000 = 2^20; 2^20 x 180 / 2^23 = 22.5 degrees. Bytes: 10 00 00.
+    /// LON raw 0xE00000; as signed 24-bit that is 0xE00000 - 2^24 = -2^21, and
+    /// -2^21 x 180 / 2^23 = -45 degrees. Bytes: E0 00 00.
+    ///
+    /// I080 (Element, 24 bits, raw). 0x4840D6. Bytes: 48 40 D6.
+    ///
+    /// I170 (Element, 48 bits, ICAO string). Eight 6-bit codes 1 to 8, most significant bit
+    /// first: 000001 000010 000011 000100 000101 000110 000111 001000 = 0x0420C41461C8.
+    /// The vendored JSON has no ICAO character table, so only the raw bits are asserted.
+    /// Bytes: 04 20 C4 14 61 C8.
+    ///
+    /// RE (Explicit, Reserved Expansion). L counts itself, so L = 4 for 3 content bytes.
+    /// Content: the REF FSPEC 0x80 (fixed, 1 octet, no FX; FRN 1 is BPS), then BPS. The BPS
+    /// group has a 4-bit Spare of 0 and BPS, 12 bits unsigned, raw 2132 = 0x854. lsb 1/10 hPa
+    /// gives 213.2 hPa above 800 hPa, within the limits 0 to 819/2 (409.5). Bits 0000 1000 0101
+    /// 0100 are bytes 08 54. Bytes: 04 80 08 54.
+    ///
+    /// Record length: 7 + 2 + 2 + 6 + 3 + 6 + 4 = 30 bytes.
+    #[test]
+    fn record_i010_i040_i130_i080_i170_re_bps_decodes_to_the_values_worked_out_by_hand() {
+        let registry = registry();
+        let spec = registry.get(21).expect("CAT021 is loaded");
+        let body: [u8; 30] = [
+            0xC5, 0x11, 0x01, 0x01, 0x81, 0x01, 0x04, // FSPEC
+            0x35, 0x0C, // I010
+            0x0B, 0x8C, // I040
+            0x10, 0x00, 0x00, 0xE0, 0x00, 0x00, // I130
+            0x48, 0x40, 0xD6, // I080
+            0x04, 0x20, 0xC4, 0x14, 0x61, 0xC8, // I170
+            0x04, 0x80, 0x08, 0x54, // RE
+        ];
+        let (record, consumed) = decode(spec, &body).expect("record decodes");
+        assert_eq!(consumed, 30);
+
+        let element = |raw: u64| Value::Element { raw };
+        let field = |name: &str, value: Value| (name.to_string(), value);
+        let expected = vec![
+            field(
+                "010",
+                Value::Group {
+                    items: vec![field("SAC", element(0x35)), field("SIC", element(0x0C))],
+                    spares: Vec::new(),
+                },
+            ),
+            field(
+                "040",
+                Value::Extended {
+                    groups_present: 2,
+                    items: vec![
+                        field("ATP", element(0)),
+                        field("ARC", element(1)),
+                        field("RC", element(0)),
+                        field("RAB", element(1)),
+                        field("DCR", element(1)),
+                        field("GBS", element(0)),
+                        field("SIM", element(0)),
+                        field("TST", element(0)),
+                        field("SAA", element(1)),
+                        field("CL", element(2)),
+                    ],
+                    spares: Vec::new(),
+                },
+            ),
+            field(
+                "130",
+                Value::Group {
+                    items: vec![
+                        field("LAT", element(0x10_0000)),
+                        field("LON", element(0xE0_0000)),
+                    ],
+                    spares: Vec::new(),
+                },
+            ),
+            field("080", element(0x48_40D6)),
+            field("170", element(0x0420_C414_61C8)),
+            field(
+                "RE",
+                Value::Explicit {
+                    raw: vec![0x80, 0x08, 0x54],
+                    decoded: Some(Box::new(Value::Compound {
+                        items: vec![field(
+                            "BPS",
+                            Value::Group {
+                                items: vec![field("BPS", element(0x854))],
+                                spares: vec![0],
+                            },
+                        )],
+                    })),
+                },
+            ),
+        ];
+        assert_eq!(record.items, expected);
+        assert!(
+            record
+                .faults
+                .iter()
+                .all(|fault| fault.code.severity() != crate::fault::Severity::Error),
+            "no error-severity fault: {:?}",
+            record.faults
+        );
+        assert!(record.faults.is_empty(), "{:?}", record.faults);
+    }
 }
