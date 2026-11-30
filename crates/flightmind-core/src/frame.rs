@@ -1,6 +1,7 @@
-//! Reads classic pcap files frame by frame and extracts UDP datagrams from frames.
+//! Reads classic pcap and pcapng files frame by frame and extracts UDP datagrams from frames.
 //!
-//! pcapng input is refused by [`FrameReader::new`] for now.
+//! For pcapng, the link type and the timestamp resolution come from the interface block of each
+//! packet, and every timestamp is reported in nanoseconds.
 use std::io::Read;
 use std::net::IpAddr;
 
@@ -10,8 +11,8 @@ use etherparse::{
     IpNumber, Ipv4HeaderSlice, Ipv6HeaderSlice, LenSource, NetSlice, SlicedPacket, TransportSlice,
 };
 use pcap_parser::pcap::PcapHeader;
-use pcap_parser::traits::PcapReaderIterator;
-use pcap_parser::{create_reader, PcapBlockOwned, PcapError};
+use pcap_parser::traits::{PcapNGPacketBlock, PcapReaderIterator};
+use pcap_parser::{create_reader, Block, InterfaceDescriptionBlock, PcapBlockOwned, PcapError};
 
 use crate::fault::{Action, Fault, FaultCode};
 
@@ -25,6 +26,16 @@ const LINKTYPE_IPV4: i32 = 228;
 const LINKTYPE_IPV6: i32 = 229;
 
 const NANOS_PER_SEC: u64 = 1_000_000_000;
+
+/// Snaplen used when a file or interface gives zero.
+const DEFAULT_SNAPLEN: u32 = 262_144;
+
+/// Timestamp units per second when an interface has no if_tsresol option (microseconds).
+const DEFAULT_TSRESOL_UNITS: u64 = 1_000_000;
+
+/// Block types of the obsolete pcapng Packet Block. Both are refused as corrupt.
+const OBSOLETE_PACKET_BLOCK: u32 = 0x0000_0002;
+const OBSOLETE_PACKET_BLOCK_ALT: u32 = 0x0200_0000;
 
 /// The parts of a classic pcap global header that the reader and writer share.
 ///
@@ -77,42 +88,52 @@ pub enum FrameOutcome<'a> {
     Fault(Fault),
 }
 
-/// Iterates over the frames of a classic pcap file.
+/// Iterates over the frames of a pcap or pcapng file.
 pub struct FrameReader<'a> {
     blocks: Box<dyn PcapReaderIterator + Send + 'a>,
     header: FileHeader,
+    /// Interfaces of the current pcapng section, in block order. Always empty for classic files.
+    interfaces: Vec<Iface>,
     next_index: u64,
     finished: bool,
 }
 
-enum Step {
-    Record {
-        used: usize,
-        frame: Result<Frame, Fault>,
-    },
-    Other {
-        used: usize,
-    },
-    NeedData,
+/// What one call to `read_block` found.
+enum Got {
+    Frame(Frame),
+    /// A block without packet data, or a classic record header.
+    Skipped,
+    /// An Interface Description Block, now recorded in the interface list.
+    Interface,
     End,
-    Fault(Fault),
 }
 
 impl<'a> FrameReader<'a> {
-    /// Opens a pcap file and reads its global header. Fails if the header is unreadable, the file
-    /// is empty, or the file is pcapng.
+    /// Opens a pcap or pcapng file and reads its header. Fails if the header is unreadable, the file
+    /// is empty, or a pcapng file has a packet block or an interface block that cannot be read
+    /// before its first interface.
     pub fn new<R>(input: R) -> Result<FrameReader<'a>, Fault>
     where
         R: Read + Send + 'a,
     {
-        let mut blocks =
-            create_reader(READER_BUFFER_BYTES, input).map_err(|err| read_fault(err, 0))?;
-        let (used, header) = match blocks.next() {
-            Ok((used, PcapBlockOwned::LegacyHeader(pcap))) => (used, FileHeader::from_pcap(&pcap)?),
+        let blocks = create_reader(READER_BUFFER_BYTES, input).map_err(|err| read_fault(err, 0))?;
+        let mut reader = FrameReader {
+            blocks,
+            // Replaced below. A pcapng file with no interface keeps this default.
+            header: pcapng_header(LINKTYPE_ETHERNET, 0),
+            interfaces: Vec::new(),
+            next_index: 0,
+            finished: false,
+        };
+        let (used, classic) = match reader.blocks.next() {
+            Ok((used, PcapBlockOwned::LegacyHeader(pcap))) => {
+                (used, Some(FileHeader::from_pcap(&pcap)?))
+            }
+            Ok((used, PcapBlockOwned::NG(Block::SectionHeader(_)))) => (used, None),
             Ok((_, PcapBlockOwned::NG(_))) => {
                 return Err(file_fault(
                     FaultCode::ErrPcapFileCorrupt,
-                    "pcapng input is not supported by the frame reader yet".to_string(),
+                    "pcapng file does not start with a section header".to_string(),
                     0,
                 ));
             }
@@ -125,13 +146,12 @@ impl<'a> FrameReader<'a> {
             }
             Err(err) => return Err(read_fault(err, 0)),
         };
-        blocks.consume(used);
-        Ok(FrameReader {
-            blocks,
-            header,
-            next_index: 0,
-            finished: false,
-        })
+        reader.blocks.consume(used);
+        match classic {
+            Some(header) => reader.header = header,
+            None => reader.read_to_first_interface()?,
+        }
+        Ok(reader)
     }
 
     pub fn header(&self) -> &FileHeader {
@@ -141,6 +161,94 @@ impl<'a> FrameReader<'a> {
     fn fail(&mut self, fault: Fault) -> Option<Result<Frame, Fault>> {
         self.finished = true;
         Some(Err(fault))
+    }
+
+    /// Reads blocks until the first Interface Description Block, which sets the file header. If the
+    /// file ends first, the header keeps its default and the reader yields no frames.
+    fn read_to_first_interface(&mut self) -> Result<(), Fault> {
+        loop {
+            match self.read_block()? {
+                Got::Interface => {
+                    let Some(iface) = self.interfaces.first() else {
+                        return Err(file_fault(
+                            FaultCode::ErrPcapFileCorrupt,
+                            "interface block was not recorded".to_string(),
+                            0,
+                        ));
+                    };
+                    self.header = pcapng_header(iface.linktype, iface.snaplen);
+                    return Ok(());
+                }
+                Got::Frame(frame) => {
+                    let offset = usize::try_from(frame.file_offset).unwrap_or(usize::MAX);
+                    return Err(file_fault(
+                        FaultCode::ErrPcapFileCorrupt,
+                        "packet block before any interface description".to_string(),
+                        offset,
+                    ));
+                }
+                Got::End => {
+                    self.finished = true;
+                    return Ok(());
+                }
+                Got::Skipped => {}
+            }
+        }
+    }
+
+    /// Reads the next block and reports what it was. An incomplete block is retried after a refill.
+    fn read_block(&mut self) -> Result<Got, Fault> {
+        loop {
+            let file_offset = self.blocks.consumed();
+            let (used, got) = match self.blocks.next() {
+                Ok((used, PcapBlockOwned::Legacy(block))) => {
+                    let frame = frame_from_record(
+                        self.next_index,
+                        file_offset,
+                        &self.header,
+                        block.ts_sec,
+                        block.ts_usec,
+                        block.origlen,
+                        block.data,
+                    )?;
+                    (used, Some(Got::Frame(frame)))
+                }
+                Ok((used, PcapBlockOwned::NG(block))) => {
+                    let is_interface = matches!(block, Block::InterfaceDescription(_));
+                    let got =
+                        match ng_block(&block, file_offset, self.next_index, &mut self.interfaces)?
+                        {
+                            Some(frame) => Got::Frame(frame),
+                            None if is_interface => Got::Interface,
+                            None => Got::Skipped,
+                        };
+                    (used, Some(got))
+                }
+                Ok((used, PcapBlockOwned::LegacyHeader(_))) => (used, Some(Got::Skipped)),
+                Err(PcapError::Incomplete(_)) => (0, None),
+                Err(PcapError::Eof) => (0, Some(Got::End)),
+                Err(err) => return Err(read_fault(err, file_offset)),
+            };
+            self.blocks.consume(used);
+            match got {
+                Some(got) => return Ok(got),
+                None => self.refill_for(file_offset)?,
+            }
+        }
+    }
+
+    /// Refills the reader buffer. Fails when a read added nothing while the input has not ended:
+    /// the pending record is then larger than the buffer.
+    fn refill_for(&mut self, file_offset: usize) -> Result<(), Fault> {
+        let before = self.blocks.data().len();
+        self.blocks
+            .refill()
+            .map_err(|err| read_fault(err, file_offset))?;
+        // The reader only grows its buffer by reading.
+        if !self.blocks.reader_exhausted() && self.blocks.data().len() == before {
+            return Err(record_too_large(file_offset));
+        }
+        Ok(())
     }
 }
 
@@ -152,54 +260,17 @@ impl Iterator for FrameReader<'_> {
             return None;
         }
         loop {
-            let file_offset = self.blocks.consumed();
-            let step = match self.blocks.next() {
-                Ok((used, PcapBlockOwned::Legacy(block))) => Step::Record {
-                    used,
-                    frame: frame_from_record(
-                        self.next_index,
-                        file_offset,
-                        &self.header,
-                        block.ts_sec,
-                        block.ts_usec,
-                        block.origlen,
-                        block.data,
-                    ),
-                },
-                Ok((used, _)) => Step::Other { used },
-                Err(PcapError::Incomplete(_)) => Step::NeedData,
-                Err(PcapError::Eof) => Step::End,
-                Err(err) => Step::Fault(read_fault(err, file_offset)),
-            };
-            match step {
-                Step::Record { used, frame } => {
-                    self.blocks.consume(used);
-                    return match frame {
-                        Ok(frame) => {
-                            self.next_index = self.next_index.saturating_add(1);
-                            Some(Ok(frame))
-                        }
-                        Err(fault) => self.fail(fault),
-                    };
+            match self.read_block() {
+                Ok(Got::Frame(frame)) => {
+                    self.next_index = self.next_index.saturating_add(1);
+                    return Some(Ok(frame));
                 }
-                Step::Other { used } => self.blocks.consume(used),
-                Step::NeedData => {
-                    let before = self.blocks.data().len();
-                    if let Err(err) = self.blocks.refill() {
-                        let fault = read_fault(err, file_offset);
-                        return self.fail(fault);
-                    }
-                    // The reader only grows its buffer by reading. If a read added nothing and
-                    // the input is not exhausted, the pending record cannot fit in the buffer.
-                    if !self.blocks.reader_exhausted() && self.blocks.data().len() == before {
-                        return self.fail(record_too_large(file_offset));
-                    }
-                }
-                Step::End => {
+                Ok(Got::Skipped | Got::Interface) => {}
+                Ok(Got::End) => {
                     self.finished = true;
                     return None;
                 }
-                Step::Fault(fault) => return self.fail(fault),
+                Err(fault) => return self.fail(fault),
             }
         }
     }
@@ -226,6 +297,189 @@ impl FileHeader {
             snaplen: pcap.snaplen,
             linktype: pcap.network.0,
         })
+    }
+}
+
+/// One interface from an Interface Description Block, with the fields that packets need.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Iface {
+    linktype: i32,
+    /// The snaplen from the block. Zero means no limit.
+    snaplen: u32,
+    /// Timestamp units per second, from the if_tsresol option. The default is 10^6.
+    units_per_sec: u64,
+    /// Whole seconds added to every timestamp, from the if_tsoffset option. The default is 0.
+    offset_s: i64,
+}
+
+/// The file header of a pcapng file, taken from its first interface. Timestamps are always
+/// nanoseconds, so `nanosecond` is true. A snaplen of zero becomes the default snaplen.
+fn pcapng_header(linktype: i32, snaplen: u32) -> FileHeader {
+    FileHeader {
+        big_endian: false,
+        nanosecond: true,
+        version_major: 2,
+        version_minor: 4,
+        thiszone: 0,
+        sigfigs: 0,
+        snaplen: if snaplen == 0 {
+            DEFAULT_SNAPLEN
+        } else {
+            snaplen
+        },
+        linktype,
+    }
+}
+
+/// A fault that stops the reader, at a point in the file given by `file_offset`.
+fn corrupt(file_offset: usize, detail: impl Into<String>) -> Fault {
+    file_fault(FaultCode::ErrPcapFileCorrupt, detail.into(), file_offset)
+}
+
+fn iface_of(idb: &InterfaceDescriptionBlock<'_>, file_offset: usize) -> Result<Iface, Fault> {
+    let units_per_sec = match idb.if_tsresol() {
+        None => DEFAULT_TSRESOL_UNITS,
+        Some(Ok(code)) => units_per_sec_of(code).ok_or_else(|| {
+            corrupt(
+                file_offset,
+                format!("if_tsresol {code:#04x} is not a supported resolution"),
+            )
+        })?,
+        Some(Err(_)) => {
+            return Err(corrupt(file_offset, "if_tsresol option cannot be read"));
+        }
+    };
+    let offset_s = match idb.if_tsoffset() {
+        None => 0,
+        Some(Ok(offset)) => offset,
+        Some(Err(_)) => {
+            return Err(corrupt(file_offset, "if_tsoffset option cannot be read"));
+        }
+    };
+    Ok(Iface {
+        linktype: idb.linktype.0,
+        snaplen: idb.snaplen,
+        units_per_sec,
+        offset_s,
+    })
+}
+
+/// Timestamp units per second for an if_tsresol value. With bit 7 clear the value is 10^v (v <= 19).
+/// With bit 7 set it is 2^(v & 0x7f) (v & 0x7f <= 63). Anything else is None.
+fn units_per_sec_of(code: u8) -> Option<u64> {
+    let exponent = u32::from(code & 0x7f);
+    if (code & 0x80) == 0 {
+        if exponent > 19 {
+            return None;
+        }
+        10_u64.checked_pow(exponent)
+    } else {
+        if exponent > 63 {
+            return None;
+        }
+        1_u64.checked_shl(exponent)
+    }
+}
+
+/// Nanoseconds since the Unix epoch for a timestamp in the interface's units. Floors the result.
+/// None when the value is outside 0 to u32::MAX seconds plus 999_999_999 ns.
+fn ts_ns_of(iface: &Iface, ts_high: u32, ts_low: u32) -> Option<u64> {
+    let units = (u64::from(ts_high) << 32) | u64::from(ts_low);
+    let sec_ns = u128::from(units)
+        .checked_mul(u128::from(NANOS_PER_SEC))?
+        .checked_div(u128::from(iface.units_per_sec))?;
+    let offset_ns = i128::from(iface.offset_s).checked_mul(i128::from(NANOS_PER_SEC))?;
+    let total = i128::try_from(sec_ns).ok()?.checked_add(offset_ns)?;
+    let max = i128::from(
+        u64::from(u32::MAX)
+            .checked_mul(NANOS_PER_SEC)?
+            .checked_add(999_999_999)?,
+    );
+    if (0..=max).contains(&total) {
+        u64::try_from(total).ok()
+    } else {
+        None
+    }
+}
+
+/// Handles one pcapng block. Returns the frame for a packet block, or None for a block that carries
+/// no packet. A Section Header clears `interfaces` and an Interface Description adds to it.
+fn ng_block(
+    block: &Block<'_>,
+    file_offset: usize,
+    index: u64,
+    interfaces: &mut Vec<Iface>,
+) -> Result<Option<Frame>, Fault> {
+    let record_offset = u64::try_from(file_offset)
+        .map_err(|_| corrupt(file_offset, "file offset does not fit in u64"))?;
+    match block {
+        Block::SectionHeader(_) => {
+            interfaces.clear();
+            Ok(None)
+        }
+        Block::InterfaceDescription(idb) => {
+            interfaces.push(iface_of(idb, file_offset)?);
+            Ok(None)
+        }
+        Block::EnhancedPacket(epb) => {
+            let iface = usize::try_from(epb.if_id)
+                .ok()
+                .and_then(|i| interfaces.get(i))
+                .ok_or_else(|| {
+                    corrupt(
+                        file_offset,
+                        format!(
+                            "packet {index} uses interface {} which is not described",
+                            epb.if_id
+                        ),
+                    )
+                })?;
+            let ts_ns = ts_ns_of(iface, epb.ts_high, epb.ts_low).ok_or_else(|| {
+                corrupt(
+                    file_offset,
+                    format!("packet {index} has a timestamp outside the supported range"),
+                )
+            })?;
+            Ok(Some(Frame {
+                index,
+                file_offset: record_offset,
+                ts_ns,
+                linktype: iface.linktype,
+                origlen: epb.origlen,
+                data: epb.packet_data().to_vec(),
+            }))
+        }
+        Block::SimplePacket(spb) => {
+            let iface = interfaces
+                .first()
+                .ok_or_else(|| corrupt(file_offset, "simple packet block before any interface"))?;
+            let mut caplen = usize::try_from(spb.origlen)
+                .unwrap_or(usize::MAX)
+                .min(spb.data.len());
+            if iface.snaplen != 0 {
+                let snaplen = usize::try_from(iface.snaplen).unwrap_or(usize::MAX);
+                caplen = caplen.min(snaplen);
+            }
+            let data = spb
+                .data
+                .get(..caplen)
+                .ok_or_else(|| corrupt(file_offset, "simple packet capture exceeds its block"))?;
+            Ok(Some(Frame {
+                index,
+                file_offset: record_offset,
+                ts_ns: 0,
+                linktype: iface.linktype,
+                origlen: spb.origlen,
+                data: data.to_vec(),
+            }))
+        }
+        Block::Unknown(unknown)
+            if unknown.block_type == OBSOLETE_PACKET_BLOCK
+                || unknown.block_type == OBSOLETE_PACKET_BLOCK_ALT =>
+        {
+            Err(corrupt(file_offset, "obsolete pcapng Packet Block"))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -1002,6 +1256,491 @@ mod tests {
                 assert_eq!(fault.file_offset, Some(50));
             }
             other => return Err(format!("expected a fault for record 2: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    // pcapng test helpers. Each takes `be`: true writes the block in big-endian byte order.
+
+    const PCAPNG_SHB: u32 = 0x0A0D_0D0A;
+    const PCAPNG_IDB: u32 = 1;
+    const PCAPNG_SPB: u32 = 3;
+    const PCAPNG_EPB: u32 = 6;
+    const PCAPNG_NRB: u32 = 4;
+    const PCAPNG_ISB: u32 = 5;
+
+    fn word(value: u32, be: bool) -> [u8; 4] {
+        if be {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        }
+    }
+
+    fn half(value: u16, be: bool) -> [u8; 2] {
+        if be {
+            value.to_be_bytes()
+        } else {
+            value.to_le_bytes()
+        }
+    }
+
+    /// Pads `bytes` with zeros to a multiple of four bytes.
+    fn pad4(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        out.resize(bytes.len().next_multiple_of(4), 0);
+        out
+    }
+
+    /// One block: type, total length, body, total length. The body must be a multiple of four bytes.
+    fn block(block_type: u32, body: &[u8], be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let total = u32::try_from(body.len().checked_add(12).ok_or("block too long")?)?;
+        let mut out = Vec::new();
+        out.extend_from_slice(&word(block_type, be));
+        out.extend_from_slice(&word(total, be));
+        out.extend_from_slice(body);
+        out.extend_from_slice(&word(total, be));
+        Ok(out)
+    }
+
+    /// One option: code, length, and a value padded to four bytes.
+    fn option(code: u16, value: &[u8], be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&half(code, be));
+        out.extend_from_slice(&half(u16::try_from(value.len())?, be));
+        out.extend_from_slice(&pad4(value));
+        Ok(out)
+    }
+
+    /// The if_tsresol option (code 9). `code` is the raw resolution byte.
+    fn tsresol(code: u8, be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        option(9, &[code], be)
+    }
+
+    /// The if_tsoffset option (code 14), in whole seconds.
+    fn tsoffset(seconds: i64, be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let bytes = if be {
+            seconds.to_be_bytes()
+        } else {
+            seconds.to_le_bytes()
+        };
+        option(14, &bytes, be)
+    }
+
+    /// Section Header Block with version 1.0 and an unknown section length.
+    fn shb(be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&word(0x1A2B_3C4D, be));
+        body.extend_from_slice(&half(1, be));
+        body.extend_from_slice(&half(0, be));
+        body.extend_from_slice(&[0xff; 8]);
+        block(PCAPNG_SHB, &body, be)
+    }
+
+    /// Interface Description Block. `options` is the encoded option list, or empty for none.
+    fn idb(
+        linktype: u16,
+        snaplen: u32,
+        options: &[u8],
+        be: bool,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&half(linktype, be));
+        body.extend_from_slice(&half(0, be));
+        body.extend_from_slice(&word(snaplen, be));
+        if !options.is_empty() {
+            body.extend_from_slice(options);
+            body.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        block(PCAPNG_IDB, &body, be)
+    }
+
+    /// Enhanced Packet Block. `units` is the timestamp in the interface's units.
+    fn epb(
+        if_id: u32,
+        units: u64,
+        data: &[u8],
+        origlen: u32,
+        be: bool,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        let ts_high = u32::try_from(units.checked_shr(32).ok_or("shift")?)?;
+        let ts_low = u32::try_from(units & 0xffff_ffff)?;
+        let mut body = Vec::new();
+        body.extend_from_slice(&word(if_id, be));
+        body.extend_from_slice(&word(ts_high, be));
+        body.extend_from_slice(&word(ts_low, be));
+        body.extend_from_slice(&word(u32::try_from(data.len())?, be));
+        body.extend_from_slice(&word(origlen, be));
+        body.extend_from_slice(&pad4(data));
+        block(PCAPNG_EPB, &body, be)
+    }
+
+    /// Simple Packet Block on interface 0.
+    fn spb(origlen: u32, data: &[u8], be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&word(origlen, be));
+        body.extend_from_slice(&pad4(data));
+        block(PCAPNG_SPB, &body, be)
+    }
+
+    /// Name Resolution Block with only its end-of-records entry.
+    fn nrb(be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        block(PCAPNG_NRB, &[0_u8; 4], be)
+    }
+
+    /// Interface Statistics Block with all fields zero.
+    fn isb(be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        block(PCAPNG_ISB, &[0_u8; 12], be)
+    }
+
+    /// Joins blocks into one file, in order.
+    fn file(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    /// Reads a whole file and returns its header and frames. Errors are returned as text.
+    fn read_all(bytes: Vec<u8>) -> Result<(FileHeader, Vec<Frame>), String> {
+        let reader = FrameReader::new(Cursor::new(bytes)).map_err(|f| format!("{f:?}"))?;
+        let header = reader.header().clone();
+        let frames = reader
+            .collect::<Result<Vec<Frame>, Fault>>()
+            .map_err(|f| format!("{f:?}"))?;
+        Ok((header, frames))
+    }
+
+    /// Opens a file and returns every item the iterator yields, in order.
+    fn items_of(bytes: Vec<u8>) -> Result<Vec<Result<Frame, Fault>>, String> {
+        let reader = FrameReader::new(Cursor::new(bytes)).map_err(|f| format!("{f:?}"))?;
+        Ok(reader.collect())
+    }
+
+    fn timestamps(frames: &[Frame]) -> Vec<u64> {
+        frames.iter().map(|f| f.ts_ns).collect()
+    }
+
+    /// A small file with two byte orders' worth of blocks: one IDB, three packets, one NRB.
+    fn sample_file(be: bool) -> Result<Vec<u8>, Box<dyn Error>> {
+        Ok(file(&[
+            shb(be)?,
+            idb(1, 0, &tsresol(9, be)?, be)?,
+            epb(0, 7, &PAYLOAD, 10, be)?,
+            nrb(be)?,
+            epb(0, 8, &PAYLOAD, 10, be)?,
+            spb(10, &PAYLOAD, be)?,
+        ]))
+    }
+
+    #[test]
+    fn frame_pcapng_two_packets_read_with_header_from_the_interface() -> TestResult {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            epb(0, 1_796_058_000_123_456, &PAYLOAD, 10, be)?,
+            epb(0, 1_796_058_001_000_000, &PAYLOAD, 10, be)?,
+        ]);
+        let (header, frames) = read_all(bytes)?;
+        assert_eq!(
+            header,
+            FileHeader {
+                big_endian: false,
+                nanosecond: true,
+                version_major: 2,
+                version_minor: 4,
+                thiszone: 0,
+                sigfigs: 0,
+                snaplen: 262_144,
+                linktype: 1,
+            }
+        );
+        assert_eq!(
+            timestamps(&frames),
+            vec![1_796_058_000_123_456_000, 1_796_058_001_000_000_000]
+        );
+        assert!(frames.iter().all(|f| f.data == PAYLOAD));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_tsresol_9_is_exact() -> TestResult {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &tsresol(9, be)?, be)?,
+            epb(0, 1_796_058_000_123_456_789, &PAYLOAD, 10, be)?,
+            epb(0, 42, &PAYLOAD, 10, be)?,
+        ]);
+        let (_, frames) = read_all(bytes)?;
+        assert_eq!(timestamps(&frames), vec![1_796_058_000_123_456_789, 42]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_tsresol_0x94_floors() -> TestResult {
+        // 0x94 has bit 7 set, so the resolution is 2^20 units per second.
+        // 3 units is 2861.02 ns, which floors to 2861. 2^20 units is exactly 1 second.
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &tsresol(0x94, be)?, be)?,
+            epb(0, 3, &PAYLOAD, 10, be)?,
+            epb(0, 1_048_576, &PAYLOAD, 10, be)?,
+        ]);
+        let (_, frames) = read_all(bytes)?;
+        assert_eq!(timestamps(&frames), vec![2_861, 1_000_000_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_tsresol_12_floors() -> TestResult {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &tsresol(12, be)?, be)?,
+            epb(0, 1_500_000_000_001, &PAYLOAD, 10, be)?,
+        ]);
+        let (_, frames) = read_all(bytes)?;
+        assert_eq!(timestamps(&frames), vec![1_500_000_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_tsoffset_100_adds_100_seconds() -> TestResult {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &tsoffset(100, be)?, be)?,
+            epb(0, 5, &PAYLOAD, 10, be)?,
+        ]);
+        let (_, frames) = read_all(bytes)?;
+        assert_eq!(timestamps(&frames), vec![100_000_005_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_second_interface_gives_linktype_101_and_mixed_fault() -> TestResult {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            idb(101, 0, &[], be)?,
+            epb(1, 7, &PAYLOAD, 10, be)?,
+        ]);
+        let (header, frames) = read_all(bytes)?;
+        assert_eq!(header.linktype, 1);
+        let frame = frames.first().ok_or("no frame read")?;
+        assert_eq!(frame.linktype, 101);
+        match udp_of(frame, header.linktype) {
+            FrameOutcome::Fault(fault) => assert_eq!(fault.code, FaultCode::ErrLinktypeMixed),
+            other => return Err(format!("expected ERR_LINKTYPE_MIXED, got {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_if_id_5_is_corrupt_then_the_reader_stops() -> TestResult {
+        let be = false;
+        let items = items_of(file(&[
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            epb(5, 1, &PAYLOAD, 10, be)?,
+        ]))?;
+        match items.as_slice() {
+            [Err(fault)] => assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt),
+            other => return Err(format!("expected one fault, got {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_packet_before_any_interface_is_refused_by_new() -> TestResult {
+        let be = false;
+        let bytes = file(&[shb(be)?, epb(0, 1, &PAYLOAD, 10, be)?]);
+        match FrameReader::new(Cursor::new(bytes)) {
+            Err(fault) => assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt),
+            Ok(_) => return Err("a packet before any interface was accepted".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_section_header_only_gives_default_header_and_no_frames() -> TestResult {
+        let be = false;
+        let (header, frames) = read_all(file(&[shb(be)?]))?;
+        assert_eq!(
+            header,
+            FileHeader {
+                big_endian: false,
+                nanosecond: true,
+                version_major: 2,
+                version_minor: 4,
+                thiszone: 0,
+                sigfigs: 0,
+                snaplen: 262_144,
+                linktype: 1,
+            }
+        );
+        assert!(frames.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_interface_snaplen_0_gives_header_snaplen_262144() -> TestResult {
+        let be = false;
+        let (header, frames) = read_all(file(&[
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            epb(0, 1, &PAYLOAD, 10, be)?,
+        ]))?;
+        assert_eq!(header.snaplen, 262_144);
+        assert_eq!(frames.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_second_section_uses_its_own_tsresol() -> TestResult {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &tsresol(9, be)?, be)?,
+            epb(0, 7, &PAYLOAD, 10, be)?,
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            epb(0, 7, &PAYLOAD, 10, be)?,
+        ]);
+        let (_, frames) = read_all(bytes)?;
+        assert_eq!(timestamps(&frames), vec![7, 7_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_simple_packet_is_cut_to_snaplen_64() -> TestResult {
+        let be = false;
+        let (_, frames) = read_all(file(&[
+            shb(be)?,
+            idb(1, 64, &[], be)?,
+            spb(100, &[0xab; 64], be)?,
+        ]))?;
+        assert_eq!(frames.len(), 1);
+        let frame = frames.first().ok_or("no frame read")?;
+        assert_eq!(frame.data, vec![0xab_u8; 64]);
+        assert_eq!(frame.ts_ns, 0);
+        assert_eq!(frame.origlen, 100);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_big_endian_section_gives_the_same_frames() -> TestResult {
+        let (header_le, frames_le) = read_all(sample_file(false)?)?;
+        let (header_be, frames_be) = read_all(sample_file(true)?)?;
+        assert_eq!(frames_le.len(), 3);
+        assert_eq!(header_le, header_be);
+        assert_eq!(frames_le, frames_be);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_name_and_statistics_blocks_are_skipped() -> TestResult {
+        let be = false;
+        let (_, frames) = read_all(file(&[
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            nrb(be)?,
+            epb(0, 1, &PAYLOAD, 10, be)?,
+            isb(be)?,
+            epb(0, 2, &PAYLOAD, 10, be)?,
+        ]))?;
+        assert_eq!(
+            frames.iter().map(|f| f.index).collect::<Vec<u64>>(),
+            vec![0, 1]
+        );
+        assert_eq!(timestamps(&frames), vec![1_000, 2_000]);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_obsolete_packet_block_is_corrupt() -> TestResult {
+        let be = false;
+        for block_type in [2_u32, 0x0200_0000] {
+            let items = items_of(file(&[
+                shb(be)?,
+                idb(1, 0, &[], be)?,
+                block(block_type, &[0_u8; 20], be)?,
+            ]))?;
+            match items.as_slice() {
+                [Err(fault)] => {
+                    assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt);
+                    assert_eq!(
+                        fault.detail.as_deref(),
+                        Some("obsolete pcapng Packet Block")
+                    );
+                }
+                other => {
+                    return Err(
+                        format!("block {block_type:#x}: expected one fault, got {other:?}").into(),
+                    )
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_seconds_above_u32_max_is_corrupt() -> TestResult {
+        let be = false;
+        // 2^32 seconds at the default microsecond resolution.
+        let items = items_of(file(&[
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            epb(0, 4_294_967_296_000_000, &PAYLOAD, 10, be)?,
+        ]))?;
+        match items.as_slice() {
+            [Err(fault)] => assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt),
+            other => return Err(format!("expected one fault, got {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_round_trip_through_pcap_out_keeps_data_time_length_and_link_type() -> TestResult
+    {
+        let be = false;
+        let bytes = file(&[
+            shb(be)?,
+            idb(1, 0, &tsresol(9, be)?, be)?,
+            epb(0, 1_796_058_000_123_456_789, &PAYLOAD, 10, be)?,
+            epb(0, 1_796_058_001_000_000_000, &PAYLOAD, 10, be)?,
+        ]);
+        let (header, original) = read_all(bytes)?;
+        let path = std::env::temp_dir().join(format!("fm-step11b-{}.pcap", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let mut out = PcapOut::create(&path, &header).map_err(|e| format!("{e}"))?;
+        for frame in &original {
+            out.write_frame(frame).map_err(|e| format!("{e}"))?;
+        }
+        out.finish().map_err(|e| format!("{e}"))?;
+        let back = read_all(fs::read(&path)?);
+        let _ = fs::remove_file(&path);
+        let (classic_header, classic) = back?;
+        assert_eq!(classic_header.linktype, 1);
+        let key = |f: &Frame| (f.ts_ns, f.origlen, f.linktype, f.data.clone());
+        assert_eq!(
+            classic.iter().map(key).collect::<Vec<_>>(),
+            original.iter().map(key).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_unsupported_tsresol_is_refused_by_new() -> TestResult {
+        let be = false;
+        // 20 is above 10^19. 0xc0 is 2^64, since bit 7 is set and the exponent is 64.
+        for code in [20_u8, 0xc0] {
+            let bytes = file(&[shb(be)?, idb(1, 0, &tsresol(code, be)?, be)?]);
+            match FrameReader::new(Cursor::new(bytes)) {
+                Err(fault) => assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt),
+                Ok(_) => return Err(format!("if_tsresol {code:#x} was accepted").into()),
+            }
         }
         Ok(())
     }
