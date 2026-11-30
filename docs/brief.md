@@ -168,7 +168,19 @@ Before dispatching Work Order 1 to Opus, Haiku-Lead must lock down these 4 param
 
 ---
 
-### 5.3 Ready-to-Dispatch Work Orders (Haiku-Lead → Opus-Architect)
+#### 5.2a Locked Parameters (confirmed by Kool)
+- **Category:** CAT021 v2.4. CAT027 is not used.
+- **Stack:** Cargo workspace. `flightmind-core` (pure Rust lib and CLI) plus a Tauri v2 desktop shell with a TypeScript UI.
+- **Scale:** Tier 2, up to 2 GB (about 10M records), streaming ingest, 500 MB RAM ceiling.
+- **License:** `MIT OR Apache-2.0`. Kool has not separately confirmed this choice.
+- **Live output and mutation:** both in scope (Kool, this session). The LLM risk still needs a design.
+- **Crate versions checked on crates.io (2026-12-01):**
+  - `etherparse` latest 0.21.1 (MIT OR Apache-2.0).
+  - `pcap-file` latest 3.0.0 (MIT only, not dual).
+  - `pcap-parser` latest 0.17.0 (MIT/Apache-2.0).
+  - `tauri-action` not checked.
+
+## 5.3 Ready-to-Dispatch Work Orders (Haiku-Lead → Opus-Architect)
 
 Haiku-Lead should pass these sequentially. Do not proceed to Work Order N+1 until Work Order N's **Acceptance Gate** passes.
 
