@@ -8,3 +8,7 @@
     clippy::panic,
     clippy::arithmetic_side_effects
 )]
+
+pub mod bits;
+pub mod fault;
+pub mod spec;

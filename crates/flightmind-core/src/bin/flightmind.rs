@@ -2,7 +2,11 @@ use clap::Parser;
 
 /// FlightMind command-line interface.
 #[derive(Parser)]
-#[command(name = "flightmind", version, about = "FlightMind command-line interface")]
+#[command(
+    name = "flightmind",
+    version,
+    about = "FlightMind command-line interface"
+)]
 struct Cli {}
 
 fn main() {

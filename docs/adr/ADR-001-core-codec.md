@@ -62,7 +62,7 @@ clean.pcap  quarantine.pcap  faults.jsonl  [envelopes.ndjson]  summary.json
 
 **Spec modules:**
 - `spec/ir.rs`, `spec/asterix_specs.rs` (JSON to IR) and `spec/builtin.rs` (embedded files plus SHA-256 pins).
-- `spec/overlay.rs` holds the overlay loader and `SpecRegistry`.
+- `spec/mod.rs` holds `SpecRegistry`. `spec/overlay.rs` holds the overlay loader (step 12).
 - Only `spec/` knows the JSON shape. The codec sees only the IR.
 
 **Module rules:**
@@ -80,24 +80,51 @@ clean.pcap  quarantine.pcap  faults.jsonl  [envelopes.ndjson]  summary.json
 
 **IR (internal representation):**
 ```rust
+pub struct RegisteredSpec { pub spec: CategorySpec, pub re: Option<CategorySpec>, pub spec_rev: String }
+pub struct CategorySpec {
+    pub kind: SpecKind,                // Basic (category with UAP) | Expansion (REF or SP layout)
+    pub category: u8,
+    pub edition: Edition,              // { major: u8, minor: u8 }
+    pub fspec: FspecKind,              // Basic: always Fx. Expansion: Fixed{bytes} from fspecByteSize, Fx if null/absent
+    pub slots: Vec<Option<ItemDef>>,   // FRN order (FRN 1 = slots[0]); None = unused slot
+}
+pub enum FspecKind { Fx, Fixed { bytes: u8 } }   // Fx: FX = bit 0x01 of each byte, max ceil(slots/7) bytes. Fixed: bytes*8 presence bits, no FX
+pub struct ItemDef { pub name: String, pub variation: Variation }
+pub enum Field { Spare { bits: u16 }, Item(ItemDef) }
 pub enum Variation {
-    Element { bit_size: u16, content: Rule<Content> },
-    Group { fields: Vec<Field> },                      // Field::Spare(u16 bits) | Field::Item(ItemId)
-    Extended { groups: Vec<Vec<Field>> },              // each group + 1 FX bit ≡ 0 mod 8 (loader checks)
-    Repetitive { kind: RepKind, element: Box<Variation> }, // RepKind::Regular{byte_size: u8 (1..=2)} | Fx
-    Explicit { kind: ExplicitKind },                   // ReservedExpansion | SpecialPurpose | Plain
-    Compound { fspec: FspecKind, slots: Vec<Option<ItemId>> }, // FspecKind::Fx | Fixed{bytes}
+    Element { bit_size: u16, content: Rule<Content> },      // 1..=64 bits
+    Group { fields: Vec<Field> },
+    Extended { groups: Vec<Vec<Field>> },                   // one FX bit after each group; each group + 1 ≡ 0 mod 8
+    Repetitive { kind: RepKind, element: Box<Variation> },  // RepKind::Regular{byte_size: u8 (1..=2)} | Fx
+    Explicit { kind: ExplicitKind },                        // Plain | ReservedExpansion | SpecialPurpose
+    Compound { slots: Vec<Option<ItemDef>> },               // FSPEC always Fx (asterix-specs Compound has no size)
 }
 pub enum Rule<T> { ContextFree(T), Dependent { path: Vec<Vec<String>>, cases: Vec<(Vec<i64>, T)>, default: T } }
-pub enum Content { Raw, Table(Vec<(u64, String)>), String(StrKind), Integer{signed: bool}, Quantity{signed: bool, lsb: Rational, unit: String, constraints: Vec<Constraint>}, Bds }
+pub enum Content {
+    Raw, Table(Vec<(u64, String)>), String(StrKind), Bds,
+    Integer { signed: bool, constraints: Vec<Constraint> },
+    Quantity { signed: bool, lsb: Rational, unit: String, constraints: Vec<Constraint> },
+}
+pub enum StrKind { Ascii, Icao, Octal }
+pub enum Constraint { EqualTo(Rational), NotEqualTo(Rational), GreaterThan(Rational), GreaterThanOrEqualTo(Rational), LessThan(Rational), LessThanOrEqualTo(Rational) }
+pub struct Rational { num: i64, den: i64 }             // normalised: den > 0, gcd(|num|, den) == 1; built with checked i128 arithmetic
 ```
 
+**FSPEC kinds.** Source: asterix-specs struct.html (Compound has no size; Expansion `expFspecSize` optional, absent = FX), the .ast files (`compound 1` for REF 1.4, bare `compound` for I021/110, 220, 295 and REF MES), and asterix-libs python `Compound._parse` / `Expansion._parse`. Not checked against the EUROCONTROL PDFs. A nested Compound uses the same FSPEC rules and codes as the root (`ERR_FSPEC_UNTERMINATED`, `ERR_FSPEC_TOO_LONG` at ceil(slots/7) bytes, `ERR_FSPEC_UNDEFINED_FRN`, `ERR_FSPEC_EMPTY`), with `item_path` set. A Fixed FSPEC with no presence bits is `ERR_FSPEC_EMPTY`; a presence bit beyond the defined slots is `ERR_FSPEC_UNDEFINED_FRN`.
+
 **IR loader rules (`SpecError`, raised at startup and never at decode time):**
-- Group, Compound and Explicit contents must be byte-aligned.
-- Numeric elements may be at most 64 bits. Larger elements must be Raw or String content.
+- The loader walks `serde_json::Value`; `SpecError` carries a JSON pointer (e.g. `/contents/catalogue/16/rule/contents`). Keys it does not use (documentation, title, date, preamble) are ignored; a missing required key is a `SpecError`.
+- Top-level tag `AsterixBasic` or `AsterixExpansion`. UAP must be `Uap` (single); slots `UapItem` or `UapItemSpare`. `Uaps` and `UapItemRFS` are `SpecError::Unsupported`.
+- Every UAP name resolves to exactly one catalogue item and every catalogue item is used exactly once. Names are unique within their parent.
+- Expansion: `fspecByteSize` integer 1..=8 gives `Fixed{bytes}` and items <= 8 × bytes; null or absent gives `Fx`.
+- Group, Compound and Explicit contents must be byte-aligned. Group and Extended fields must be Spare, Element or Group.
+- Extended is a flat JSON list in which `null` marks an FX bit. It must end with `null`; each segment is non-empty and its bits + 1 ≡ 0 mod 8. An Extended without a trailing `null` is `Unsupported`.
+- Repetitive element has a fixed size; Regular: bits ≡ 0 mod 8, byteSize 1..=2; Fx: bits + 1 ≡ 0 mod 8.
+- Elements are 1..=64 bits for every content type. Larger is a `SpecError` in Work Order 1.
+- Numbers are evaluated exactly into `Rational`: `NumDiv` by zero, `NumPow` with a negative exponent, or any i64 overflow is a `SpecError`. Quantity `lsb` must be > 0.
 - `Dependent` is allowed only on content, never on a variation. CAT021 2.4 needs only content-level `Dependent`.
-- Nesting is at most 32 levels deep.
-- An unknown JSON tag is rejected with its path.
+- Nesting is at most 32 levels deep. An unknown JSON tag is rejected with its path.
+- RE attachment: the REF Expansion's category equals the Basic's, and the Basic has exactly one `ReservedExpansion` slot.
 
 **Decoded value (internal type):**
 - Each element stores its raw integer, not a scaled value. Non-zero spare bits are stored too. Together these make byte-exact re-encoding possible.
@@ -173,9 +200,9 @@ The decoder works over `body = block[3..len]`, with `c = 0`. Each `decode_record
 | Explicit: L = 1 | `WARN_EXPLICIT_EMPTY` | continues |
 | Explicit inner fault: content decoded only inside its own L − 1 byte window | `ERR_EXPLICIT_CONTENT_INVALID` (inner code and path in `detail`) or `ERR_EXPLICIT_UNDERFLOW` (bytes left over) | contained: raw bytes kept, `action_taken: KEPT_RAW`, record continues because L bounds it |
 | a spare is non-zero | `WARN_SPARE_NONZERO` (value preserved) | continues |
-| a scaled value is outside a spec constraint | `WARN_VALUE_OUT_OF_RANGE` | continues |
+| a value is outside a spec constraint (raw for Integer, raw × LSB for Quantity, compared exactly) | `WARN_VALUE_OUT_OF_RANGE` | continues |
 
-The explicit rows use L, the item's length octet. The length octet counts itself (from memory; checked in step 5 and step 14).
+The explicit rows use L, the item's length octet. The length octet counts itself (asterix-libs python `Explicit._parse` reads L × 8 bits including the length octet; `_create` writes len + 1). Not checked against the EUROCONTROL text; step 17 checks it against real data.
 
 **Record status:**
 - `OK`: the record decoded, it has no error-severity fault, its block parsed to exactly `len`, and the runtime check `encode(record) == bytes` passed. The comparison is semantic when the record carries `WARN_NONCANONICAL_FX`.
@@ -362,6 +389,8 @@ Changes from the brief's example, each with its reason:
   }
 }
 ```
+
+**Fault severity.** `Fault` does not store severity. Serialisation writes `severity` from `FaultCode::severity()` (prefix rule); deserialisation rejects a `severity` that contradicts `code`.
 
 **Node encoding rules:**
 
