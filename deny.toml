@@ -1,0 +1,11 @@
+# Licenses not listed in `allow` (including GPL-3.0, AGPL-3.0 and LGPL-3.0) are rejected.
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
