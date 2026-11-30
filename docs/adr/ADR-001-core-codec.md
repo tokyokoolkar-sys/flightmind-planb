@@ -182,25 +182,31 @@ The decoder works over `body = block[3..len]`, with `c = 0`. Each `decode_record
 | bytes run out while FX = 1 | `ERR_FSPEC_UNTERMINATED` (offset of FSPEC start, bytes read) | fails |
 | FX = 1 on FSPEC byte 7 (the UAP is 49 slots) | `ERR_FSPEC_TOO_LONG` | fails |
 | a presence bit is set for an unused `-` slot (FRN 43 to 47) | `ERR_FSPEC_UNDEFINED_FRN` (FRN in `detail`) | fails |
-| no presence bits at all | `ERR_FSPEC_EMPTY`, or `WARN_TRAILING_PADDING` if the rest of the body is all zeros | fails, or ends cleanly in the padding case |
-| last FSPEC byte has no presence bits (but not the only byte) | `WARN_NONCANONICAL_FX` | continues |
+| no presence bit in any FSPEC byte (one byte, or several such as `0x01 0x00`) | `ERR_FSPEC_EMPTY`; at record level only, `WARN_TRAILING_PADDING` instead when every byte from the FSPEC start to the end of `body` is `0x00` | fails, or ends cleanly in the padding case |
+| at least one presence bit, and the last FSPEC byte (not the only byte) has none, e.g. `0x81 0x00` | `WARN_NONCANONICAL_FX` | continues |
+
+Rows are evaluated top to bottom; first match wins.
+
+**Padding result.** At record level, an FSPEC with no presence bits followed only by `0x00` to the end of `body` makes `decode_record` return `Ok` with a `Record` whose `items` is empty and whose `faults` is exactly one `WARN_TRAILING_PADDING` (action `NONE`, `byte_offset_in_block = 3 + start`, `remaining_bytes = body.len() - start`). Consumed is `body.len() - start`. `decode_block` treats it as the end of the block: no record envelope; the fault is written to `faults.jsonl` and counted in `summary.json`; the frame stays clean. Padding never applies inside a Compound or an RE window. An all-zero FSPEC there is `ERR_FSPEC_EMPTY`, which inside RE is contained as `ERR_EXPLICIT_CONTENT_INVALID` with `KEPT_RAW`.
 
 **Item rules (items decode in UAP order; every read is bounded by the end of `body`):**
 
 | Condition | Fault | Record result |
 |---|---|---|
 | Element or Group too short | `ERR_ITEM_TRUNCATED` (`item_path`, need/have bits) | fails |
-| Extended: bytes run out while FX = 1 | `ERR_EXTENDED_UNTERMINATED` | fails |
+| Extended: FX = 1 and the next group with its FX bit does not fit in the remaining bytes (none left, or only part of it) | `ERR_EXTENDED_UNTERMINATED` | fails |
 | Extended: FX = 1 on the last defined group | `ERR_EXTENDED_TOO_LONG` | fails |
 | Repetitive (Regular): read REP; `REP × element_bits` (checked multiply) exceeds the remaining bits. This bound is checked before any allocation. | `ERR_REP_OVERRUN` (rep, element bits, remaining) | fails |
 | Repetitive (Regular): REP = 0 | `WARN_REP_ZERO` | continues |
-| Repetitive (FX): bytes run out while FX = 1 | `ERR_REP_FX_UNTERMINATED` | fails |
+| Repetitive (FX): layout | none | elements are read one after another; each is followed by one FX bit, the low bit of its last octet (element bits + 1 is a multiple of 8, loader rule). FX = 1 means another element follows; FX = 0 ends the item. At least one element is always present. The count is bounded only by `body`; elements are pushed as read, with no allocation sized from an untrusted count. |
+| Repetitive (FX): the first element is cut short | `ERR_ITEM_TRUNCATED` | fails |
+| Repetitive (FX): FX = 1 and the next element with its FX bit does not fit in the remaining bytes | `ERR_REP_FX_UNTERMINATED` (elements read so far in `detail`) | fails |
 | Explicit: L = 0 | `ERR_EXPLICIT_LEN_ZERO` | fails |
 | Explicit: L − 1 exceeds the remaining bytes | `ERR_EXPLICIT_OVERRUN` (this is the RE overrun) | fails |
 | Explicit: L = 1 | `WARN_EXPLICIT_EMPTY` | continues |
 | Explicit inner fault: content decoded only inside its own L − 1 byte window | `ERR_EXPLICIT_CONTENT_INVALID` (inner code and path in `detail`) or `ERR_EXPLICIT_UNDERFLOW` (bytes left over) | contained: raw bytes kept, `action_taken: KEPT_RAW`, record continues because L bounds it |
 | a spare is non-zero | `WARN_SPARE_NONZERO` (value preserved) | continues |
-| a value is outside a spec constraint (raw for Integer, raw × LSB for Quantity, compared exactly) | `WARN_VALUE_OUT_OF_RANGE` | continues |
+| a value is outside a spec constraint (raw for Integer, raw x LSB for Quantity, compared exactly in i128) | `WARN_VALUE_OUT_OF_RANGE`; if the exact comparison overflows i128 the value counts as outside, with `detail` "value could not be compared exactly (i128 overflow)" | continues |
 
 The explicit rows use L, the item's length octet. The length octet counts itself (asterix-libs python `Explicit._parse` reads L × 8 bits including the length octet; `_create` writes len + 1). Not checked against the EUROCONTROL text; step 17 checks it against real data.
 

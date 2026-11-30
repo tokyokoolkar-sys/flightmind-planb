@@ -26,6 +26,7 @@ pub enum FaultCode {
     ErrExplicitUnderflow,
     ErrExtendedTooLong,
     ErrExtendedUnterminated,
+    ErrFrameMalformed,
     ErrFspecEmpty,
     ErrFspecTooLong,
     ErrFspecUndefinedFrn,
@@ -43,6 +44,7 @@ pub enum FaultCode {
     ErrRoundtripMismatch,
     ErrUdpTruncated,
     InfoSkippedCategory,
+    InfoSkippedLinktype,
     WarnBlockTailFailed,
     WarnExplicitEmpty,
     WarnNoncanonicalFx,
@@ -64,6 +66,7 @@ impl FaultCode {
             | FaultCode::ErrExplicitUnderflow
             | FaultCode::ErrExtendedTooLong
             | FaultCode::ErrExtendedUnterminated
+            | FaultCode::ErrFrameMalformed
             | FaultCode::ErrFspecEmpty
             | FaultCode::ErrFspecTooLong
             | FaultCode::ErrFspecUndefinedFrn
@@ -87,7 +90,7 @@ impl FaultCode {
             | FaultCode::WarnSpareNonzero
             | FaultCode::WarnTrailingPadding
             | FaultCode::WarnValueOutOfRange => Severity::Warning,
-            FaultCode::InfoSkippedCategory => Severity::Info,
+            FaultCode::InfoSkippedCategory | FaultCode::InfoSkippedLinktype => Severity::Info,
         }
     }
 }
@@ -116,6 +119,8 @@ pub struct Fault {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_offset: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_offset: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub declared_len: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_bytes: Option<u32>,
@@ -136,6 +141,8 @@ pub struct FaultJson {
     byte_offset_in_block: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     frame_offset: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     declared_len: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,6 +169,7 @@ impl From<Fault> for FaultJson {
             item_path: f.item_path,
             byte_offset_in_block: f.byte_offset_in_block,
             frame_offset: f.frame_offset,
+            file_offset: f.file_offset,
             declared_len: f.declared_len,
             remaining_bytes: f.remaining_bytes,
             action_taken: f.action_taken,
@@ -187,6 +195,7 @@ impl TryFrom<FaultJson> for Fault {
             item_path: j.item_path,
             byte_offset_in_block: j.byte_offset_in_block,
             frame_offset: j.frame_offset,
+            file_offset: j.file_offset,
             declared_len: j.declared_len,
             remaining_bytes: j.remaining_bytes,
             action_taken: j.action_taken,
@@ -219,6 +228,7 @@ mod tests {
             FaultCode::ErrExplicitUnderflow,
             FaultCode::ErrExtendedTooLong,
             FaultCode::ErrExtendedUnterminated,
+            FaultCode::ErrFrameMalformed,
             FaultCode::ErrFspecEmpty,
             FaultCode::ErrFspecTooLong,
             FaultCode::ErrFspecUndefinedFrn,
@@ -236,6 +246,7 @@ mod tests {
             FaultCode::ErrRoundtripMismatch,
             FaultCode::ErrUdpTruncated,
             FaultCode::InfoSkippedCategory,
+            FaultCode::InfoSkippedLinktype,
             FaultCode::WarnBlockTailFailed,
             FaultCode::WarnExplicitEmpty,
             FaultCode::WarnNoncanonicalFx,
@@ -270,6 +281,7 @@ mod tests {
             item_path: Some("I021/040".to_string()),
             byte_offset_in_block: Some(12),
             frame_offset: Some(40),
+            file_offset: Some(1_000_000),
             declared_len: Some(64),
             remaining_bytes: Some(9),
             action_taken: Action::QuarantinedBlock,
@@ -287,6 +299,7 @@ mod tests {
             item_path: None,
             byte_offset_in_block: None,
             frame_offset: None,
+            file_offset: None,
             declared_len: None,
             remaining_bytes: None,
             action_taken: Action::None,
@@ -337,6 +350,7 @@ mod tests {
             item_path: Some("I021/040".to_string()),
             byte_offset_in_block: Some(12),
             frame_offset: Some(40),
+            file_offset: Some(1_000_000),
             declared_len: Some(64),
             remaining_bytes: Some(9),
             action_taken: Action::QuarantinedBlock,
@@ -354,6 +368,7 @@ mod tests {
             "item_path",
             "byte_offset_in_block",
             "frame_offset",
+            "file_offset",
             "declared_len",
             "remaining_bytes",
             "action_taken",
