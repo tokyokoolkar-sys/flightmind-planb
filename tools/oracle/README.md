@@ -176,7 +176,7 @@ pcap, so both decoders see the same bytes.
 
 Status: PASS at edition 2.4. `compare_croatia.py` on `croatia500_v24.json` and `sample500-decode.ndjson` (500 records each side) gives 60 compared paths, 21,620 values, 0 unmapped, 0 mismatches, exit 0. Negative controls N1 to N9 each give the expected mismatch and exit 1.
 
-Scope: the 500-record sample only. Item 295 and the top-level item RE do not occur in the sample, so their duplicate definitions are not exercised. Subfields named RE inside items 151, 155, 157 and 160 are compared (see the counts below).
+Scope: the 500-record sample only. Item 295 and the top-level item RE do not occur in the sample, so their duplicate definitions are not exercised. Subfields named RE inside items 151, 155, 157 and 160 are compared (see the counts below). SP is absent from the 17c sample, as top-level RE is, so SP is not checked by this oracle. In the run of the 17c compare (with the 6bitschar value check), the skip reason `flightmind field not printed by croatia` was 0. The script prints a skip reason only when its count is above 0, so that line did not appear.
 
 ### Decoder
 - Croatia decoder: `asterix.exe`, banner `Asterix 2.8.11 Nov 15 2026` (from `asterix.exe -h`),
@@ -255,9 +255,10 @@ and no field name. Names not in the table map to themselves. The table was not c
   fields use `r mod 2^bits` and must lie in -2^(bits-1) .. 2^(bits-1)-1. Unsigned fields must lie in
   0 .. 2^bits-1. For `hex` and `octal` the printed digits are read as an integer. For `6bitschar` the
   FlightMind raw is written as characters with a copy of `SIXBITCODE` (DataItemBits.cpp lines 31-34), and
-  the two strings must match exactly.
+  the two strings must match exactly. The mapping is many-to-one for codes 0, 27 to 47 and 58 to 63, which all print as a space in `SIXBITCODE`, so text equality is weaker than raw equality for those codes: two raw values whose codes both print as a space pass the text check, even when the raw values differ.
 - Value check (counts toward PASS): for a scaled field whose FlightMind value is a number, the two values
   must differ by at most 1e-7.
+- 6bitschar value check: when the FlightMind `value` string is not null, it must equal the Croatia string. A null FlightMind value is counted and printed as `6bitschar fields with null flightmind value (not compared)`; it is not a mismatch.
 - Skipped: `FX` and `spare`. Items are compared by presence.
 - Exit codes: 0 pass, 1 mismatch, 2 unmapped fields (a Croatia field whose FlightMind name never
   appears in the run), 3 config error.

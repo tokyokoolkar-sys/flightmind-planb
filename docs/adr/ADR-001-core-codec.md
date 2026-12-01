@@ -135,7 +135,7 @@ pub struct Rational { num: i64, den: i64 }             // normalised: den > 0, g
 
 **Output partition:**
 - Every input frame goes to exactly one of `clean.pcap` or `quarantine.pcap`.
-- A frame goes to `quarantine.pcap` if any block in it has a fault of severity `error`.
+- A frame goes to `quarantine.pcap` iff it has a fault of severity Error. Info faults on a frame (`INFO_SKIPPED_LINKTYPE`) leave it in `clean.pcap` and are counted in `summary.json`.
 - Non-UDP frames, unsupported link types and non-021 ASTERIX categories pass through to `clean.pcap` unchanged and are counted. This is item 2 in For Kool.
 - Records that decoded from a quarantined frame are still emitted, with status `OK` or `RECOVERED`.
 - Output pcap headers are copied from the input. A pcapng input is written as classic pcap with nanosecond timestamps and the first interface's link type. A packet on a different link type gets `ERR_LINKTYPE_MIXED` and goes to quarantine.
@@ -153,8 +153,11 @@ Offsets are into the UDP payload. The UDP payload is bounded by the UDP length f
 Setup:
 - `o = 0`, `P = payload.len()`.
 - Frame-level checks happen first:
-  - UDP length is greater than the captured bytes: `ERR_UDP_TRUNCATED`, frame quarantined.
-  - IPv4 fragment: `ERR_IP_FRAGMENTED`, frame quarantined, no reassembly.
+  - The frame's link type differs from the output link type (pcapng with mixed interfaces): `ERR_LINKTYPE_MIXED`, frame quarantined.
+  - Link type not in (1, 101, 113, 228, 229): `INFO_SKIPPED_LINKTYPE`, action SKIPPED, frame stays clean.
+  - Headers do not parse and the frame cannot be classified as UDP or non-UDP: `ERR_FRAME_MALFORMED`, frame quarantined.
+  - UDP length, or the IP length of a UDP packet, is greater than the captured bytes: `ERR_UDP_TRUNCATED`, frame quarantined. A known non-UDP packet cut short passes through.
+  - IPv4 fragment (MF set or offset > 0) or IPv6 fragment header: `ERR_IP_FRAGMENTED`, frame quarantined, no reassembly.
 
 | State and condition | Fault (severity) | Action | Next state |
 |---|---|---|---|
@@ -166,6 +169,8 @@ Setup:
 | `o + len > P` (checked add) | `ERR_LEN_OVERRUN` (error), with `declared_len` and `remaining_bytes` | rest becomes a SplitFault; this covers both truncated UDP and a bad LEN, which cannot be told apart | DONE |
 | `cat` not in the registry | `INFO_SKIPPED_CATEGORY` | block counted, not decoded, frame stays clean | `o += len` |
 | otherwise | none | yield `Block{offset: o, cat, bytes: p[o..o+len]}` | `o += len` |
+
+Below the table: rows are evaluated top to bottom, first match wins. If every remaining byte is `0x00` (a run of any length >= 1), the rest is padding: `Padding` with `WARN_TRAILING_PADDING`, action NONE, frame stays clean. This row is checked before the `P - o < 3` row, so one or two zero bytes are padding, not `ERR_BLOCK_HEADER_TRUNCATED`. Every split fault has action `QUARANTINED_BLOCK`.
 
 **Containment rule:** block K+1's start depends only on block K's checked `len`. Nothing in state machine B can move `o`.
 
@@ -208,7 +213,7 @@ Rows are evaluated top to bottom; first match wins.
 | a spare is non-zero | `WARN_SPARE_NONZERO` (value preserved) | continues |
 | a value is outside a spec constraint (raw for Integer, raw x LSB for Quantity, compared exactly in i128) | `WARN_VALUE_OUT_OF_RANGE`; if the exact comparison overflows i128 the value counts as outside, with `detail` "value could not be compared exactly (i128 overflow)" | continues |
 
-The explicit rows use L, the item's length octet. The length octet counts itself (asterix-libs python `Explicit._parse` reads L × 8 bits including the length octet; `_create` writes len + 1). Not checked against the EUROCONTROL text; step 17 checks it against real data.
+The explicit rows use L, the item's length octet. The length octet counts itself (asterix-libs python `Explicit._parse` reads L × 8 bits including the length octet; `_create` writes len + 1). Not checked against the EUROCONTROL text or by any oracle; sample500, random10k and the 17c sample contain no RE or SP. Covered only by unit tests F11, F12 and the overlay tests.
 
 **Record status:**
 - `OK`: the record decoded, it has no error-severity fault, its block parsed to exactly `len`, and the runtime check `encode(record) == bytes` passed. The comparison is semantic when the record carries `WARN_NONCANONICAL_FX`.
@@ -221,7 +226,7 @@ The explicit rows use L, the item's length octet. The length octet counts itself
 **File-level faults:**
 - An unreadable header gives `ERR_PCAP_FILE_CORRUPT`.
 - A record larger than the reader buffer (1 MiB) gives `ERR_PCAP_RECORD_TOO_LARGE`.
-- The input ending inside a record or block after the file header gives ERR_UNFRAMED_TAIL.
+- Magic `0xa1b2cd34`, an empty file, a pcapng packet whose interface id has no IDB, an obsolete pcapng Packet Block (type 2), and a timestamp that does not fit classic pcap (seconds > u32::MAX or < 0) are `ERR_PCAP_FILE_CORRUPT`. The input ending inside a record or block after the file header was read is `ERR_UNFRAMED_TAIL` (error), not `ERR_PCAP_FILE_CORRUPT`.
 - In all three cases the run stops reading, flushes, renames its outputs and exits with code 3. Classic pcap has no sync marker, so there is no reliable next packet to resume from.
 
 ### Fault classes for the acceptance gate

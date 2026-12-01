@@ -13,7 +13,9 @@ Records are matched by order. For each Croatia field (FX and spare are skipped) 
   * maps the name to its FlightMind name (NAME_MAP; other names map to themselves);
   * converts the printed Croatia value back to the raw integer with the XML definition, and compares
     it with the FlightMind raw value;
-  * for a scaled field, compares the printed decimal with the FlightMind value (tolerance 1e-7).
+  * for a scaled field, compares the printed decimal with the FlightMind value (tolerance 1e-7);
+  * for a 6bitschar field whose FlightMind value is not null, compares that string with the Croatia string.
+    A null FlightMind value is counted and is not a mismatch.
 
 Also compared for every record: the set of present items.
 Unmapped: a Croatia field whose mapped FlightMind name never appears in any envelope of the run.
@@ -240,6 +242,8 @@ def check_field(spec: FieldSpec, cro_value: object, fm_raw: int, fm_value: objec
         text = sixbit_text(fm_raw, spec.bits // 6)
         if text != cro_value:
             problems.append(f"raw: croatia {cro_value!r}, flightmind raw {fm_raw} reads as {text!r}")
+        if fm_value is not None and fm_value != cro_value:
+            problems.append(f"value: croatia {cro_value!r}, flightmind {fm_value!r}")
     elif spec.encoding in ("hex", "octal"):
         if not isinstance(cro_value, str):
             return [f"type: croatia value {cro_value!r} is not a string"]
@@ -290,6 +294,7 @@ def compare(cro_path: str, fm_path: str, cat: int, xml_path: str) -> int:
     compared: Counter = Counter()
     skipped: Counter = Counter()
     unmapped: Counter = Counter()
+    null_6bit: Counter = Counter()
     mismatches: List[Tuple[int, str]] = []
 
     for index in range(max(len(cro_records), len(fm_records))):
@@ -328,6 +333,8 @@ def compare(cro_path: str, fm_path: str, cat: int, xml_path: str) -> int:
                 continue
             fm_raw, fm_value = fm_fields[fm_key]
             compared[path] += 1
+            if spec.encoding == "6bitschar" and fm_value is None:
+                null_6bit[path] += 1
             for problem in check_field(spec, cro_value, fm_raw, fm_value):
                 mismatches.append((index, f"{path}: {problem}"))
         for key in fm_fields:
@@ -343,6 +350,9 @@ def compare(cro_path: str, fm_path: str, cat: int, xml_path: str) -> int:
     print(f"unmapped croatia fields (flightmind never prints the mapped name in this run): {len(unmapped)}")
     for path in sorted(unmapped):
         print(f"  {path}: {unmapped[path]}")
+    print(f"6bitschar fields with null flightmind value (not compared): {sum(null_6bit.values())}")
+    for path in sorted(null_6bit):
+        print(f"  {path}: {null_6bit[path]}")
     print(f"mismatches: {len(mismatches)}")
     for index, text in mismatches[:10]:
         print(f"  record {index}: {text}")
