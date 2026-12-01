@@ -387,6 +387,25 @@ fn clean_refuses_case_variant_of_an_output_name_with_force() -> TestResult {
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn clean_refuses_envelopes_name_that_differs_only_in_case_from_clean_pcap() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_refuses_envelopes_case_variant")?;
+    let out = scratch.0.join("out");
+    let options = CleanOptions {
+        envelopes: Some(out.join("CLEAN.PCAP")),
+        ..CleanOptions::default()
+    };
+    let err = match run_clean(&input, &out, &options) {
+        Err(err) => err,
+        Ok(_) => return Err("run_clean accepted a case variant of clean.pcap".into()),
+    };
+    assert!(matches!(err, PipelineError::OutputClash { .. }));
+    assert_eq!(err.exit_code(), 2);
+    assert!(partial_files(&out)?.is_empty());
+    Ok(())
+}
+
 /// A classic little-endian microsecond file with the given records. Each record is
 /// (ts_sec, ts_usec, bytes), with the fields written as given.
 fn classic_micro_file(records: &[(u32, u32, Vec<u8>)]) -> Result<Vec<u8>, Box<dyn Error>> {

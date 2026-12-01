@@ -281,7 +281,7 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
 - Overlays cannot replace standard catalogue items.
 - Directory handling: files matching `*.overlay.json` directly in `--overlay-dir`, no recursion, at most 1 MB each, sorted by name.
 - IR limits apply: nesting at most 32 levels, numeric elements at most 64 bits, `RepetitiveRegular` byteSize at most 2.
-- Envelopes from an overlay carry `spec_source: "custom-overlay"` and `spec_rev: "<id>@<version>"`.
+- Envelopes from an overlay keep `spec_source: "asterix-specs"` and the built-in `spec_rev` (addendum 5, B4). The overlay label is in `items.<KEY>.overlay`.
 
 ### Canonical Record Envelope (`schemas/envelope-1.0.0.schema.json`)
 

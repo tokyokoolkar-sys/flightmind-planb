@@ -306,7 +306,7 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
 - Directory handling: files matching `*.overlay.json` directly in `--overlay-dir`, no recursion, at most 1 MB each, sorted by name.
 - IR limits apply: nesting at most 32 variation levels, numeric elements at most 64 bits, `RepetitiveRegular` byteSize at most 2.
 - serde_json's limit of 127 nested JSON arrays and objects applies first and gives OverlayError::Format ("recursion limit exceeded"). For nested Groups it allows at most 23 levels. Cheaper shapes such as nested Repetitives can still reach the 32-level check, which gives OverlayError::Spec.
-- Envelopes from an overlay carry `spec_source: "custom-overlay"` and `spec_rev: "<id>@<version>"`.
+- Envelopes from an overlay carry `spec_source: "asterix-specs"` and the built-in `spec_rev`. The overlay label is in `explicit.overlay`.
 
 ### Canonical Record Envelope (`schemas/envelope-1.0.0.schema.json`)
 
@@ -346,9 +346,9 @@ Changes from the brief's example, each with its reason:
         "category": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
         "edition": { "type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$" },
         "ref_edition": { "type": ["string", "null"], "pattern": "^[0-9]+\\.[0-9]+$" },
-        "edition_confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-        "spec_source": { "enum": ["asterix-specs", "custom-overlay"] },
-        "spec_rev": { "type": "string" },
+        "edition_confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "spec_source": { "enum": ["asterix-specs", "custom-overlay", null] },
+        "spec_rev": { "type": ["string", "null"] },
         "sac": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
         "sic": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 },
         "tod_seconds": { "type": ["number", "null"], "minimum": 0, "exclusiveMaximum": 86400 },
@@ -376,20 +376,22 @@ Changes from the brief's example, each with its reason:
     "leaf": { "type": "object", "additionalProperties": false, "required": ["raw"],
               "properties": { "raw": { "type": ["integer", "string"] }, "value": { "type": ["number", "string", "null"] },
                               "unit": { "type": "string" }, "label": { "type": "string" } } },
-    "explicit": { "type": "object", "additionalProperties": false, "required": ["len", "raw_hex", "decoded", "decode_error"],
+    "explicit": { "type": "object", "additionalProperties": false, "required": ["len", "raw_hex", "decoded", "decode_error", "overlay"],
                   "properties": { "len": { "type": "integer", "minimum": 1, "maximum": 255 },
                                   "raw_hex": { "type": "string", "pattern": "^([0-9a-f]{2})*$" },
                                   "decoded": { "oneOf": [ { "type": "null" }, { "$ref": "#/$defs/node" } ] },
                                   "decode_error": { "type": ["string", "null"] }, "overlay": { "type": ["string", "null"] } } },
     "node": { "anyOf": [ { "$ref": "#/$defs/leaf" }, { "$ref": "#/$defs/explicit" },
                          { "type": "array", "items": { "$ref": "#/$defs/node" } },
-                         { "type": "object", "propertyNames": { "pattern": "^([A-Z0-9]+|_ext|_spare)$" } } ] },
+                         { "type": "object", "propertyNames": { "pattern": "^([A-Z0-9]+|_ext|_spare)$" },
+                           "properties": { "_spare": { "type": "array", "items": { "type": ["integer", "string"] } } } } ] },
     "fault": { "type": "object", "additionalProperties": false, "required": ["code", "severity", "action_taken"],
                "properties": { "code": { "type": "string", "pattern": "^(ERR|WARN|INFO)_[A-Z0-9_]+$" },
                                "severity": { "enum": ["error", "warning", "info"] },
                                "item_path": { "type": ["string", "null"] },
                                "byte_offset_in_block": { "type": ["integer", "null"], "minimum": 0 },
                                "frame_offset": { "type": ["integer", "null"], "minimum": 0 },
+                               "file_offset": { "type": ["integer", "null"], "minimum": 0 },
                                "declared_len": { "type": ["integer", "null"], "minimum": 0 },
                                "remaining_bytes": { "type": ["integer", "null"], "minimum": 0 },
                                "action_taken": { "enum": ["QUARANTINED_FRAME", "QUARANTINED_BLOCK", "QUARANTINED_RECORD_TAIL", "KEPT_RAW", "SKIPPED", "NONE"] },
@@ -405,7 +407,7 @@ Changes from the brief's example, each with its reason:
 | Node type | JSON form |
 |---|---|
 | Element | leaf `{raw, value, unit?, label?}`. `raw` is an integer up to 53 bits, otherwise a lowercase hex string (I021/250 BDS is 64 bits). |
-| Group | object of subitem name to node; `_spare: [u64…]` only when a spare is non-zero |
+| Group | object of subitem name to node; `_spare` only when a spare is non-zero: an array of the spares in field order, each an integer below 2^53, otherwise 16 lowercase hex digits |
 | Extended | the same object, plus `_ext: <groups present>` |
 | Repetitive | array of nodes |
 | Explicit | `explicit` object |

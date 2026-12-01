@@ -19,7 +19,7 @@ use crate::envelope::{BlockCtx, Envelope, FrameCtx};
 use crate::fault::{Fault, FaultCode, Severity};
 use crate::frame::{udp_of, FileHeader, Frame, FrameOutcome, FrameReader, UdpDatagram};
 use crate::sink::envelopes::{partial_path_of, push_line, EnvelopeWriter};
-use crate::sink::faults::is_error_envelope;
+use crate::sink::faults::is_faults_envelope;
 use crate::sink::pcap_out::PcapOut;
 use crate::spec::overlay::OverlayError;
 use crate::spec::SpecRegistry;
@@ -363,8 +363,8 @@ struct FrameState {
     cat021: bool,
     /// Every envelope of the frame as NDJSON. Filled only when an envelopes file is written.
     all: Vec<u8>,
-    /// The error-severity envelopes of the frame as NDJSON.
-    errors: Vec<u8>,
+    /// The envelopes of the frame that go to `faults.jsonl`, as NDJSON.
+    faults: Vec<u8>,
 }
 
 /// Reads frames in order and sends each one to its output.
@@ -542,8 +542,8 @@ impl<'a> Pipeline<'a> {
         if self.sinks.envelopes.is_some() {
             push_line(&mut state.all, envelope).map_err(serialise)?;
         }
-        if self.sinks.faults.is_some() && is_error_envelope(envelope) {
-            push_line(&mut state.errors, envelope).map_err(serialise)?;
+        if self.sinks.faults.is_some() && is_faults_envelope(envelope) {
+            push_line(&mut state.faults, envelope).map_err(serialise)?;
         }
         Ok(())
     }
@@ -557,7 +557,6 @@ impl<'a> Pipeline<'a> {
         if state.error {
             bump(&mut self.counts.quarantined);
             write_frame(&mut self.sinks.quarantine, frame)?;
-            write_lines(&mut self.sinks.faults, &state.errors)?;
         } else {
             if is_udp && state.cat021 {
                 bump(&mut self.counts.clean_cat021);
@@ -566,6 +565,7 @@ impl<'a> Pipeline<'a> {
             }
             write_frame(&mut self.sinks.clean, frame)?;
         }
+        write_lines(&mut self.sinks.faults, &state.faults)?;
         write_lines(&mut self.sinks.envelopes, &state.all)
     }
 }
@@ -689,7 +689,7 @@ fn check_outputs(input: &Path, finals: &[PathBuf], force: bool) -> Result<(), Pi
                     path: candidate.clone(),
                 });
             }
-            let target = canonical_target(candidate)?;
+            let target = clash_key(canonical_target(candidate)?);
             if seen.contains(&target) {
                 return Err(PipelineError::OutputClash {
                     path: candidate.clone(),
@@ -765,6 +765,16 @@ fn canonical_target(path: &Path) -> Result<PathBuf, PipelineError> {
     })?;
     let dir = fs::canonicalize(dir).map_err(|err| io_at(dir, err))?;
     Ok(dir.join(name))
+}
+
+/// The form in which two output paths are compared for a clash. Windows file names are
+/// case-insensitive, so the lowercase path is the key there.
+fn clash_key(target: PathBuf) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(target.to_string_lossy().to_lowercase())
+    } else {
+        target
+    }
 }
 
 fn remove_partials(finals: &[PathBuf]) -> Result<(), PipelineError> {

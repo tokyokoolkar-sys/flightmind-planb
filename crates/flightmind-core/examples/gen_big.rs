@@ -281,6 +281,17 @@ fn join(parts: &[&[u8]]) -> Vec<u8> {
     parts.iter().flat_map(|part| part.iter().copied()).collect()
 }
 
+/// An Ethernet / IPv4 / UDP frame to port 21 carrying `payload`. Copied from
+/// `tests/support/fixtures.rs`.
+fn udp_bytes(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let builder = PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12])
+        .ipv4([192, 168, 1, 1], [192, 168, 1, 2], 20)
+        .udp(21, 1234);
+    let mut bytes = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut bytes, payload)?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,15 +322,4 @@ mod tests {
         );
         Ok(())
     }
-}
-
-/// An Ethernet / IPv4 / UDP frame to port 21 carrying `payload`. Copied from
-/// `tests/support/fixtures.rs`.
-fn udp_bytes(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
-    let builder = PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12])
-        .ipv4([192, 168, 1, 1], [192, 168, 1, 2], 20)
-        .udp(21, 1234);
-    let mut bytes = Vec::with_capacity(builder.size(payload.len()));
-    builder.write(&mut bytes, payload)?;
-    Ok(bytes)
 }

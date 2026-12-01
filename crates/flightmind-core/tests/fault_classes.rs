@@ -678,6 +678,29 @@ fn f13_good_record_then_bad_record_recovers_the_first_and_quarantines_the_tail()
     assert_partition(&run, &[0], 0)
 }
 
+#[test]
+fn f13_recovered_record_is_written_to_faults_jsonl() -> TestResult {
+    let good = good_block()?;
+    // The same fixture as the F13 test above: record 0 recovers, record 1 quarantines the tail.
+    let fspec_only: [u8; 1] = [0x81];
+    let bad = block_of(&[GOOD_RECORD.as_slice(), fspec_only.as_slice()])?;
+    let run = run(
+        "f13_faults_jsonl",
+        &[udp_frame(0, &join(&[bad.as_slice(), good.as_slice()]))?],
+    )?;
+    let written = read_envelopes(&run.out.join("faults.jsonl"))?;
+    let [recovered, quarantined] = written.as_slice() else {
+        return Err(format!("expected 2 lines in faults.jsonl, got {}", written.len()).into());
+    };
+    assert_eq!(frame_index_of(recovered), Some(0));
+    assert_eq!(block_index_of(recovered), Some(0));
+    assert_eq!(record_index_of(recovered), Some(0));
+    assert_eq!(health_of(recovered), Some("RECOVERED"));
+    assert_eq!(fault_codes_of(recovered), ["WARN_BLOCK_TAIL_FAILED"]);
+    assert_eq!(record_index_of(quarantined), Some(1));
+    assert_eq!(health_of(quarantined), Some("QUARANTINED"));
+    Ok(())
+}
 /// The codes of the faults in one envelope.
 fn fault_codes_of(envelope: &Json) -> Vec<String> {
     faults_in(envelope)
