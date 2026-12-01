@@ -48,9 +48,10 @@ pub struct CleanOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
     pub frames_in: u64,
-    /// UDP frames with no error-severity fault. Their blocks may be skipped or empty.
+    /// UDP frames with at least one CAT021 record and no error-severity fault.
     pub frames_clean_cat021: u64,
-    /// Frames that are not UDP, plus frames with only an info-severity fault.
+    /// Frames that are not UDP, UDP frames with no CAT021 record, and frames with only an
+    /// info-severity fault. Each of these is written to `clean.pcap`.
     pub frames_passthrough: u64,
     pub frames_quarantined: u64,
     pub records_by_status: RecordsByStatus,
@@ -358,6 +359,8 @@ fn commit<T>(
 struct FrameState {
     /// True once any fault of the frame has error severity.
     error: bool,
+    /// True once the frame has a CAT021 record.
+    cat021: bool,
     /// Every envelope of the frame as NDJSON. Filled only when an envelopes file is written.
     all: Vec<u8>,
     /// The error-severity envelopes of the frame as NDJSON.
@@ -507,6 +510,9 @@ impl<'a> Pipeline<'a> {
                 for (record_index, outcome) in records.iter().enumerate() {
                     let record_index = u32::try_from(record_index).unwrap_or(u32::MAX);
                     let envelope = Envelope::from_record(ctx, spec, record_index, outcome);
+                    if cat == 21 {
+                        state.cat021 = true;
+                    }
                     self.counts.records.count(outcome.status);
                     for fault in &envelope.health.faults {
                         self.count(fault, state);
@@ -553,7 +559,7 @@ impl<'a> Pipeline<'a> {
             write_frame(&mut self.sinks.quarantine, frame)?;
             write_lines(&mut self.sinks.faults, &state.errors)?;
         } else {
-            if is_udp {
+            if is_udp && state.cat021 {
                 bump(&mut self.counts.clean_cat021);
             } else {
                 bump(&mut self.counts.passthrough);

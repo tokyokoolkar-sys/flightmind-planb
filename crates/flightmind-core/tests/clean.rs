@@ -402,6 +402,48 @@ fn clean_truncated_tail_gives_complete_false_and_unframed_tail() -> TestResult {
     Ok(())
 }
 
+/// A UDP frame whose only block is CAT048. No spec is loaded for CAT048, so the block is skipped.
+fn cat048_frame(index: u64, ts_ns: u64) -> Result<Frame, Box<dyn Error>> {
+    frame_of(index, udp_frame(&[48, 0, 4, 0])?, ts_ns)
+}
+
+#[test]
+fn clean_cat048_frame_is_passthrough_not_cat021() -> TestResult {
+    let scratch = Scratch::new("clean_cat048_frame_is_passthrough_not_cat021");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    let mut broken = block_of(&[GOOD_RECORD.as_slice()])?;
+    broken.extend_from_slice(&[0x15, 0x01]);
+    let frames = [
+        frame_of(0, udp_frame(&block_of(&[GOOD_RECORD.as_slice()])?)?, TS)?,
+        cat048_frame(1, TS + 1_000_000)?,
+        frame_of(2, udp_frame(&broken)?, TS + 2_000_000)?,
+    ];
+    let mut out = PcapOut::create(&input, &header())?;
+    for frame in &frames {
+        out.write_frame(frame)?;
+    }
+    out.finish()?;
+    let out_dir = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out_dir, &CleanOptions::default())?;
+
+    assert_eq!(summary.frames_in, 3);
+    assert_eq!(summary.frames_clean_cat021, 1);
+    assert_eq!(summary.frames_passthrough, 1);
+    assert_eq!(summary.frames_quarantined, 1);
+    let [frame0, frame1, frame2] = frames.as_slice() else {
+        return Err("expected 3 frames".into());
+    };
+    let clean = read_frames(&out_dir.join("clean.pcap"))?;
+    let clean_data: Vec<&Vec<u8>> = clean.iter().map(|frame| &frame.data).collect();
+    assert_eq!(clean_data, [&frame0.data, &frame1.data]);
+    let quarantine = read_frames(&out_dir.join("quarantine.pcap"))?;
+    let quarantine_data: Vec<&Vec<u8>> = quarantine.iter().map(|frame| &frame.data).collect();
+    assert_eq!(quarantine_data, [&frame2.data]);
+    Ok(())
+}
+
 #[cfg(feature = "cli")]
 #[test]
 fn clean_cli_second_run_exits_2() -> TestResult {

@@ -20,3 +20,5 @@ pub mod frame;
 pub mod sink;
 pub mod spec;
 pub mod summary;
+#[cfg(feature = "testkit")]
+pub mod testkit;

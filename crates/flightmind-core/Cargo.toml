@@ -6,11 +6,17 @@ license.workspace = true
 
 [features]
 cli = ["dep:clap"]
+testkit = []
 
 [[bin]]
 name = "flightmind"
 path = "src/bin/flightmind.rs"
 required-features = ["cli"]
+
+[[example]]
+name = "verify_partition"
+path = "examples/verify_partition.rs"
+required-features = ["testkit"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
