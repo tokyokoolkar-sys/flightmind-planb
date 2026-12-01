@@ -714,3 +714,56 @@ fn clean_cli_budget_reached_exits_4() -> TestResult {
     assert!(out.join("run.json").exists());
     Ok(())
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn decode_cli_writes_every_envelope_and_exits_0() -> TestResult {
+    let (scratch, input) = three_frame_input("decode_cli_writes_every_envelope_and_exits_0")?;
+    let ndjson = scratch.0.join("all.ndjson");
+    let run = Command::new(env!("CARGO_BIN_EXE_flightmind"))
+        .arg("decode")
+        .arg(&input)
+        .arg("--ndjson")
+        .arg(&ndjson)
+        .output()?;
+    assert_eq!(run.status.code(), Some(0));
+    let text = fs::read_to_string(&ndjson)?;
+    let lines = text
+        .lines()
+        .map(serde_json::from_str::<Json>)
+        .collect::<Result<Vec<Json>, _>>()?;
+    let ok_lines = lines
+        .iter()
+        .filter(|line| line.pointer("/health/status") == Some(&Json::from("OK")))
+        .count();
+    assert_eq!(ok_lines, 2);
+    assert_eq!(lines.len(), 3);
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn clean_cli_budget_message_names_the_envelopes_file_given() -> TestResult {
+    let (scratch, input) =
+        three_frame_input("clean_cli_budget_message_names_the_envelopes_file_given")?;
+    let out = scratch.0.join("out");
+    let envelopes = scratch.0.join("all.ndjson");
+    let run = Command::new(env!("CARGO_BIN_EXE_flightmind"))
+        .arg("clean")
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .arg("--envelopes")
+        .arg(&envelopes)
+        .arg("--max-envelope-bytes")
+        .arg("1")
+        .output()?;
+    assert_eq!(run.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("all.ndjson reached its byte budget of 1 bytes"),
+        "stderr was: {stderr}"
+    );
+    assert!(!stderr.contains("envelopes.ndjson"), "stderr was: {stderr}");
+    Ok(())
+}

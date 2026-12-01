@@ -258,8 +258,9 @@ pub fn run_decode(input: &Path, ndjson: &Path) -> Result<RunSummary, PipelineErr
     remove_partials(&finals)?;
 
     let (header, opened) = open(input)?;
-    let sinks = Sinks::for_decode(ndjson, DEFAULT_MAX_BYTES)?;
-    let counts = Counts::new(DEFAULT_MAX_BYTES, Some(DEFAULT_MAX_BYTES));
+    // Decode has no byte budget: every envelope is written, so no line is refused.
+    let sinks = Sinks::for_decode(ndjson, u64::MAX)?;
+    let counts = Counts::new(u64::MAX, Some(u64::MAX));
     let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts);
     let stop = pipeline.read(opened)?;
     let Pipeline {

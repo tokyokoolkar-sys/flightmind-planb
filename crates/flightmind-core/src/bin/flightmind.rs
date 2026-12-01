@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -109,7 +109,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             let summary = run_clean(&input, &out, &opts)?;
             println!("{}", to_json(&summary)?);
             if summary.complete {
-                Ok(budget_exit(&summary))
+                Ok(budget_exit(&summary, opts.envelopes.as_deref()))
             } else {
                 eprintln!(
                     "flightmind: run stopped at a file-level fault; see stop_fault in run.json"
@@ -119,8 +119,9 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
         }
         Command::Decode { input, ndjson } => {
             let summary = run_decode(&input, &ndjson)?;
+            // Decode has no byte budget, so a complete run exits 0.
             if summary.complete {
-                Ok(budget_exit(&summary))
+                Ok(0)
             } else {
                 eprintln!(
                     "flightmind: run stopped at a file-level fault; the NDJSON file is incomplete"
@@ -144,8 +145,8 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
 }
 
 /// The exit code of a complete run: 4 when a byte budget refused a line, else 0. Each budget that
-/// refused a line is named on stderr.
-fn budget_exit(summary: &RunSummary) -> u8 {
+/// refused a line is named on stderr. `envelopes` is the `--envelopes` path, named by its file name.
+fn budget_exit(summary: &RunSummary, envelopes: Option<&Path>) -> u8 {
     let mut code = 0;
     if let Some(frame) = summary.faults_output.budget_reached_at_frame {
         eprintln!(
@@ -154,10 +155,14 @@ fn budget_exit(summary: &RunSummary) -> u8 {
         );
         code = EXIT_BUDGET;
     }
-    if let Some(output) = &summary.envelopes_output {
+    if let (Some(output), Some(path)) = (&summary.envelopes_output, envelopes) {
         if let Some(frame) = output.budget_reached_at_frame {
+            let name = path
+                .file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy();
             eprintln!(
-                "flightmind: envelopes.ndjson reached its byte budget of {} bytes at frame {frame}; some envelopes were not written",
+                "flightmind: {name} reached its byte budget of {} bytes at frame {frame}; some envelopes were not written",
                 output.max_bytes
             );
             code = EXIT_BUDGET;
