@@ -429,7 +429,7 @@ Changes from the brief's example, each with its reason:
 - Dependent content resolves its path against the same record. If the path is missing, the default content applies.
 
 **Output files:**
-- `faults.jsonl` has one envelope per `RECOVERED` or `QUARANTINED` record or block.
+- `faults.jsonl` has one envelope per `RECOVERED` or `QUARANTINED` record, block or frame.
 - Warnings on `OK` records are counted in `summary.json` only, so a file full of warnings does not produce gigabytes of output.
 - `--envelopes <file>` writes every envelope. It is opt-in: at about 1.5 KB per record (estimate), 10M records would be about 15 GB.
 - Info faults (`INFO_SKIPPED_CATEGORY`, `INFO_SKIPPED_LINKTYPE`) and `WARN_TRAILING_PADDING` produce no envelope; they are counted in `summary.json`.
