@@ -10,6 +10,10 @@ use sha2::{Digest, Sha256};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
+/// Records in `ADSB_COMSOFT_20261001-00.pcap` (hour 00). Source: `flightmind/data/reports/
+/// ADSB_COMSOFT_20261001-00.compression.json`, field `raw_records` (also `decoded_points`).
+const EXPECTED_RECORDS: u64 = 1_017_761;
+
 fn sha256_hex(path: &Path) -> Result<String, Box<dyn Error>> {
     let bytes = fs::read(path)?;
     let digest = Sha256::digest(&bytes);
@@ -25,16 +29,32 @@ fn real_sample_is_clean_and_passes_through_unchanged() -> TestResult {
     let out = std::env::temp_dir().join(format!("flightmind-real-sample-{}", std::process::id()));
 
     let summary = run_clean(&input, &out, &CleanOptions::default())?;
+    println!("{}", serde_json::to_string_pretty(&summary)?);
 
     assert!(
         summary.complete,
         "run stopped early: {:?}",
         summary.stop_fault
     );
+    assert_eq!(summary.records_by_status.ok, EXPECTED_RECORDS, "OK records");
     assert_eq!(summary.records_by_status.recovered, 0, "RECOVERED records");
     assert_eq!(
         summary.records_by_status.quarantined, 0,
         "QUARANTINED records"
+    );
+    assert_eq!(summary.frames_in, EXPECTED_RECORDS, "frames_in");
+    assert_eq!(
+        summary.frames_clean_cat021, EXPECTED_RECORDS,
+        "frames_clean_cat021"
+    );
+    let error_codes: Vec<&String> = summary
+        .faults_by_code
+        .keys()
+        .filter(|code| code.starts_with("ERR_"))
+        .collect();
+    assert!(
+        error_codes.is_empty(),
+        "error faults raised: {error_codes:?}"
     );
     assert_eq!(
         sha256_hex(&out.join("clean.pcap"))?,

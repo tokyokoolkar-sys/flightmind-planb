@@ -230,8 +230,8 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
 
 | # | Fixture | Expected result |
 |---|---|---|
-| F1 | snaplen cuts the UDP payload | `ERR_UDP_TRUNCATED`; next frame identical |
-| F2 | good block followed by 2 stray bytes | block 0 records `OK`; `ERR_BLOCK_HEADER_TRUNCATED`; frame quarantined |
+| F1 | the frame is cut short of its IPv4 total length (snaplen), or only the UDP length is too large | `ERR_UDP_TRUNCATED`; next frame identical |
+| F2 | good block followed by 2 stray bytes (stray bytes non-zero) | block 0 records `OK`; `ERR_BLOCK_HEADER_TRUNCATED`; frame quarantined |
 | F3 | LEN = 0, 1, 2 | `ERR_LEN_TOO_SMALL` |
 | F4 | LEN greater than remaining bytes | `ERR_LEN_OVERRUN` |
 | F5 | FX = 1 on every byte up to the block end | `ERR_FSPEC_UNTERMINATED`; next block identical |
@@ -244,6 +244,8 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
 | F12 | RE underflow (FSPEC 0x80 with L = 6); RE inner overrun (BPS + SH flagged, L covers only BPS) | `RECOVERED`, RE kept raw, next record in the block `OK` |
 | F13 | block with record 0 good and record 1 bad | record 0 `RECOVERED` + `WARN_BLOCK_TAIL_FAILED`; tail `QUARANTINED`; next block identical |
 | F14 | trailing zero bytes; a CAT023 block between two CAT021 blocks; an IPv4 fragment | `WARN_TRAILING_PADDING` (clean); `INFO_SKIPPED_CATEGORY` (clean, both CAT021 blocks `OK`); `ERR_IP_FRAGMENTED` |
+| F15 | IPv4 header with IHL = 4, in a 10-byte Ethernet frame | `ERR_FRAME_MALFORMED`; next frame identical |
+| F16 | pcapng with two interfaces (Ethernet, raw IP), a packet on the second | `ERR_LINKTYPE_MIXED`, quarantined; packets on the first stay OK |
 
 "Identical" means equal to the result of decoding that block or frame on its own.
 
@@ -289,7 +291,7 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
     "layout": {
       "type": "object", "additionalProperties": false, "required": ["tag", "contents"],
       "properties": {
-        "tag": { "enum": ["Expansion", "Variation", "Basic"] },
+        "tag": { "enum": ["AsterixExpansion", "Variation", "AsterixBasic"] },
         "contents": { "type": "object", "$comment": "asterix-specs JSON; validated by the Rust loader" }
       }
     }
@@ -298,7 +300,7 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
 ```
 
 **Loader rules (fail closed, at startup):**
-- Pairing: `kind: sp` needs `Expansion` or `Variation`. `kind: re` needs `Expansion`. `kind: category` needs `Basic`.
+- Pairing: `kind: sp` and `kind: re` need `AsterixExpansion`. `kind: category` needs `AsterixBasic`. `Variation` is reserved and rejected with `LayoutNotSupported` in Work Order 1. The old tag `Expansion` gives `UnknownLayoutTag`.
 - `target` must match a loaded spec, which in Work Order 1 means `21` / `"2.4"`.
 - Two overlays with the same `(target, kind)` and overlapping `match` raise `ERR_OVERLAY_CONFLICT` and the run refuses to start. No `match` counts as global.
 - An overlay with a `match` beats a global overlay, and a global overlay beats the built-in spec.
