@@ -421,6 +421,10 @@ fn good_record_flattens_to_the_expected_cells() -> TestResult {
     );
     assert_eq!(cell(&columns, &row, "i021_150_as")?, &FlatValue::Null);
     assert_eq!(cell(&columns, &row, "i021_sp_hex")?, &FlatValue::Null);
+    assert_eq!(
+        cell(&columns, &row, "raw_bytes")?,
+        &FlatValue::Bytes(GOOD_RECORD.to_vec())
+    );
     Ok(())
 }
 
@@ -464,7 +468,7 @@ fn re_underflow_record_nulls_every_re_leaf_and_keeps_the_hex() -> TestResult {
 }
 
 #[test]
-fn frame_fault_envelope_flattens_with_null_net_and_raw_block() -> TestResult {
+fn frame_fault_envelope_flattens_with_null_net_and_raw_bytes() -> TestResult {
     let envelope = frame_fault_envelope()?;
     let columns = flat_columns(&cat021()?);
     let row = flatten(&columns, &envelope)?;
@@ -475,7 +479,7 @@ fn frame_fault_envelope_flattens_with_null_net_and_raw_block() -> TestResult {
     }
     assert_eq!(cell(&columns, &row, "i021_re_hex")?, &FlatValue::Null);
     assert_eq!(cell(&columns, &row, "src_ip")?, &FlatValue::Null);
-    assert_eq!(cell(&columns, &row, "raw_block")?, &FlatValue::Null);
+    assert_eq!(cell(&columns, &row, "raw_bytes")?, &FlatValue::Null);
     Ok(())
 }
 

@@ -4,6 +4,8 @@
 //! Every other frame goes to `clean.pcap`, including passthrough frames (not UDP, or a link type
 //! that is not sliced). Each output is written as `<name>.partial` and renamed when complete.
 //! `run.json` is renamed last, so its presence marks a finished run.
+//!
+//! Envelopes are written to their files as they are made; nothing is collected per frame.
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -354,17 +356,13 @@ fn commit<T>(
     Ok((name, path))
 }
 
-/// A frame's own state while it is processed. Nothing here outlives the frame.
-#[derive(Default)]
+/// A frame's routing state. Two flags; envelopes are not kept here.
+#[derive(Default, Clone, Copy)]
 struct FrameState {
     /// True once any fault of the frame has error severity.
     error: bool,
     /// True once the frame has a CAT021 record.
     cat021: bool,
-    /// Every envelope of the frame as NDJSON. Filled only when an envelopes file is written.
-    all: Vec<u8>,
-    /// The envelopes of the frame that go to `faults.jsonl`, as NDJSON.
-    faults: Vec<u8>,
 }
 
 /// Reads frames in order and sends each one to its output.
@@ -374,6 +372,8 @@ struct Pipeline<'a> {
     linktype: i32,
     sinks: Sinks,
     counts: Counts,
+    /// Scratch buffer for one serialised envelope. Cleared before each envelope, so it holds at most one line.
+    line: Vec<u8>,
 }
 
 /// What the reader gave for one run: a reader, or the fault that refused the file.
@@ -391,6 +391,7 @@ impl<'a> Pipeline<'a> {
             linktype,
             sinks,
             counts: Counts::default(),
+            line: Vec::new(),
         }
     }
 
@@ -436,7 +437,7 @@ impl<'a> Pipeline<'a> {
                     frame,
                 };
                 if let Some(envelope) = Envelope::from_frame_fault(&ctx, &fault) {
-                    self.emit(&envelope, &mut state)?;
+                    self.emit(&envelope)?;
                 }
                 false
             }
@@ -470,7 +471,7 @@ impl<'a> Pipeline<'a> {
                         bytes: span(payload, offset, len),
                     };
                     if let Some(envelope) = Envelope::from_block_fault(&ctx, &fault) {
-                        self.emit(&envelope, state)?;
+                        self.emit(&envelope)?;
                     }
                 }
                 SplitItem::Block { offset, cat, bytes } => {
@@ -517,7 +518,7 @@ impl<'a> Pipeline<'a> {
                     for fault in &envelope.health.faults {
                         self.count(fault, state);
                     }
-                    self.emit(&envelope, state)?;
+                    self.emit(&envelope)?;
                 }
             }
         }
@@ -537,17 +538,24 @@ impl<'a> Pipeline<'a> {
         *entry = entry.saturating_add(1);
     }
 
-    /// Serialises an envelope into the frame's buffers, for the envelopes and faults files.
-    fn emit(&self, envelope: &Envelope, state: &mut FrameState) -> Result<(), PipelineError> {
-        if self.sinks.envelopes.is_some() {
-            push_line(&mut state.all, envelope).map_err(serialise)?;
+    /// Writes one envelope as an NDJSON line to the envelopes file, and to faults.jsonl when its
+    /// status is RECOVERED or QUARANTINED.
+    fn emit(&mut self, envelope: &Envelope) -> Result<(), PipelineError> {
+        let to_faults = self.sinks.faults.is_some() && is_faults_envelope(envelope);
+        if self.sinks.envelopes.is_none() && !to_faults {
+            return Ok(());
         }
-        if self.sinks.faults.is_some() && is_faults_envelope(envelope) {
-            push_line(&mut state.faults, envelope).map_err(serialise)?;
+        self.line.clear();
+        push_line(&mut self.line, envelope).map_err(serialise)?;
+        write_lines(&mut self.sinks.envelopes, &self.line)?;
+        if to_faults {
+            write_lines(&mut self.sinks.faults, &self.line)?;
         }
         Ok(())
     }
 
+    /// Writes the frame to quarantine.pcap when it has an error-severity fault, else to clean.pcap.
+    /// Its envelopes were already written, and no envelope field depends on this choice.
     fn route(
         &mut self,
         frame: &Frame,
@@ -556,17 +564,15 @@ impl<'a> Pipeline<'a> {
     ) -> Result<(), PipelineError> {
         if state.error {
             bump(&mut self.counts.quarantined);
-            write_frame(&mut self.sinks.quarantine, frame)?;
+            write_frame(&mut self.sinks.quarantine, frame)
         } else {
             if is_udp && state.cat021 {
                 bump(&mut self.counts.clean_cat021);
             } else {
                 bump(&mut self.counts.passthrough);
             }
-            write_frame(&mut self.sinks.clean, frame)?;
+            write_frame(&mut self.sinks.clean, frame)
         }
-        write_lines(&mut self.sinks.faults, &state.faults)?;
-        write_lines(&mut self.sinks.envelopes, &state.all)
     }
 }
 

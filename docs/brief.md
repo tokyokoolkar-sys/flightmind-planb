@@ -131,7 +131,7 @@ Every stage reads and emits this exact envelope so the Cleaner, Event Viewer, Mu
       }
     ]
   },
-  "raw_block_hex": "150057..."
+  "raw_hex": "150057..."
 }
 ```
 
@@ -234,7 +234,7 @@ DELIVERABLES REQUIRED:
 
 ACCEPTANCE GATE (Verified by Haiku-Lead):
 - Fingerprinter correctly separates a synthetic PCAP mixing CAT021 v2.1, v2.4, and v2.6 across two UDP multicast groups with >=99% accuracy on a 20-block sample window.
-- Every decoded field maps back to exact `[start_bit, end_bit]` offsets in `raw_block_hex` for click-to-highlight in the Event Viewer.
+- Every decoded field maps back to exact `[start_bit, end_bit]` offsets in `raw_hex` for click-to-highlight in the Event Viewer.
 ```
 
 #### Work Order 3: Interactive Packet Mutator, Re-Encoder & UTC Restamp Replayer

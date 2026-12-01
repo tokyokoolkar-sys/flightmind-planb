@@ -54,7 +54,8 @@ pub struct Envelope {
     pub provenance: Provenance,
     pub asterix: Asterix,
     pub health: Health,
-    pub raw_block_hex: Option<String>,
+    /// Lowercase hex of the bytes in provenance.byte_span. None when byte_span is None.
+    pub raw_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -136,6 +137,11 @@ impl Envelope {
         outcome: &RecordOutcome,
     ) -> Envelope {
         let record = &outcome.record;
+        let byte_span = record_span(ctx, outcome.span);
+        let raw_hex = byte_span
+            .as_ref()
+            .and(record_bytes(ctx, outcome.span))
+            .map(hex);
         let summary = summarize(&spec.spec, record);
         let scope = Scope {
             record,
@@ -158,7 +164,7 @@ impl Envelope {
                 pcap_ts_ns: ctx.frame.frame.ts_ns.to_string(),
                 net: Some(net_of(ctx.udp)),
                 block_span: block_span(ctx),
-                byte_span: record_span(ctx, outcome.span),
+                byte_span,
             },
             asterix: Asterix {
                 category: Some(spec.spec.category),
@@ -177,7 +183,7 @@ impl Envelope {
                 status: health_status(outcome.status),
                 faults: record_faults(ctx, outcome),
             },
-            raw_block_hex: Some(hex(ctx.bytes)),
+            raw_hex,
         }
     }
 
@@ -188,6 +194,7 @@ impl Envelope {
             return None;
         }
         let span = block_span(ctx);
+        let raw_hex = span.as_ref().map(|_| hex(ctx.bytes));
         Some(Envelope {
             envelope_version: ENVELOPE_VERSION,
             provenance: Provenance {
@@ -205,7 +212,7 @@ impl Envelope {
                 status: HealthStatus::Quarantined,
                 faults: vec![fault.clone()],
             },
-            raw_block_hex: Some(hex(ctx.bytes)),
+            raw_hex,
         })
     }
 
@@ -231,7 +238,7 @@ impl Envelope {
                 status: HealthStatus::Quarantined,
                 faults: vec![fault.clone()],
             },
-            raw_block_hex: None,
+            raw_hex: None,
         })
     }
 }
@@ -314,6 +321,14 @@ fn record_span(ctx: &BlockCtx<'_>, span: (u32, u32)) -> Option<Span> {
         .checked_add(u64::from(from))?;
     let length = u64::from(to).checked_sub(u64::from(from))?;
     Some(Span { start, length })
+}
+
+/// The bytes of a record inside the block, from `span` as `record_span` counts it. None when the
+/// range does not fit in the block.
+fn record_bytes<'b>(ctx: &BlockCtx<'b>, span: (u32, u32)) -> Option<&'b [u8]> {
+    let (from, to) = span;
+    ctx.bytes
+        .get(usize::try_from(from).ok()?..usize::try_from(to).ok()?)
 }
 
 fn edition_text(edition: &Edition) -> String {

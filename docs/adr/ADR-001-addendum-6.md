@@ -1,4 +1,5 @@
 # ADR-001 addendum 6: flat column mapping (step 14)
+Superseded in part by addendum 7: column raw_block is now raw_bytes
 
 Source: Opus-Architect answer to the lead, 2026-12-01, to four points that blocked step 14. Condensed copy of the normative rules.
 

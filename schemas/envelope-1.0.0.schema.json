@@ -3,7 +3,7 @@
   "$id": "https://github.com/tokyokoolkar-sys/flightmind-planb/schemas/envelope-1.0.0.schema.json",
   "title": "FlightMind Canonical Record Envelope 1.0.0",
   "type": "object", "additionalProperties": false,
-  "required": ["envelope_version", "provenance", "asterix", "health", "raw_block_hex"],
+  "required": ["envelope_version", "provenance", "asterix", "health", "raw_hex"],
   "properties": {
     "envelope_version": { "const": "1.0.0" },
     "provenance": {
@@ -44,7 +44,7 @@
         "faults": { "type": "array", "items": { "$ref": "#/$defs/fault" } }
       }
     },
-    "raw_block_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" }
+    "raw_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" }
   },
   "$defs": {
     "span": { "type": ["object", "null"], "additionalProperties": false, "required": ["start", "length"],

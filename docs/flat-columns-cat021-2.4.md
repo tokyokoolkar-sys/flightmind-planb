@@ -35,7 +35,7 @@ i021_150_as holds IAS in NM/s when i021_150_im is 0 and Mach when it is 1. Nulla
 | 27 | `fault_count` | uint16 | no | `health.faults` |
 | 28 | `first_fault_code` | utf8-dict | yes | `health.faults[0].code` |
 | 29 | `faults_json` | utf8 | no | `health.faults` |
-| 30 | `raw_block` | binary | yes | `raw_block_hex` |
+| 30 | `raw_bytes` | binary | yes | `raw_hex` |
 | 31 | `i021_010_sac` | int64 | yes | `asterix.items.I010.SAC.raw` |
 | 32 | `i021_010_sic` | int64 | yes | `asterix.items.I010.SIC.raw` |
 | 33 | `i021_040_atp` | int64 | yes | `asterix.items.I040.ATP.value` |

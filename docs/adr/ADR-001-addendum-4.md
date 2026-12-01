@@ -1,4 +1,5 @@
 # ADR-001 addendum 4: envelope constructors, health, nulls, spans, Explicit items, summary
+Superseded in part by addendum 7: raw_block_hex is now raw_hex (the bytes of byte_span)
 
 Source: Opus-Architect answer to the lead, 2026-12-01, to six points that blocked step 13. This file is a condensed copy of the normative rules. The lead saved it so workers read exact rules.
 

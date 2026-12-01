@@ -1,7 +1,7 @@
 //! Flat columnar mapping (ADR-001, "Flat columnar mapping (Parquet / Arrow)"; plan step 14).
 //!
 //! `flat_columns` turns a registered spec (the Basic CAT021 spec and its REF 1.4 layout) into the
-//! column list: the fixed provenance, ASTERIX summary, health and raw block columns, then one column
+//! column list: the fixed provenance, ASTERIX summary, health and raw bytes column, then one column
 //! per leaf of the spec. `flatten` reads one envelope into one dense row, with cell `i` belonging to
 //! column `i`. The column types are a plain enum named after the ADR's Arrow types, so this module
 //! needs no Arrow crate. Step 19 maps them to Arrow.
@@ -126,7 +126,7 @@ pub enum FixedColumn {
     FaultCount,
     FirstFaultCode,
     FaultsJson,
-    RawBlock,
+    RawBytes,
 }
 
 /// One cell of a flat row.
@@ -235,7 +235,7 @@ fn fixed(
     }
 }
 
-/// The columns that do not depend on the spec: provenance, ASTERIX summary, health and raw block.
+/// The columns that do not depend on the spec: provenance, ASTERIX summary, health and raw bytes.
 fn fixed_columns() -> Vec<ColumnDef> {
     vec![
         fixed(
@@ -442,11 +442,11 @@ fn fixed_columns() -> Vec<ColumnDef> {
             "health.faults",
         ),
         fixed(
-            FixedColumn::RawBlock,
-            "raw_block",
+            FixedColumn::RawBytes,
+            "raw_bytes",
             ColumnType::Binary,
             true,
-            "raw_block_hex",
+            "raw_hex",
         ),
     ]
 }
@@ -863,7 +863,7 @@ fn fixed_value(column: FixedColumn, envelope: &Envelope) -> Result<FlatValue, St
         FixedColumn::FaultsJson => FlatValue::Str(
             serde_json::to_string(&health.faults).map_err(|error| error.to_string())?,
         ),
-        FixedColumn::RawBlock => match envelope.raw_block_hex.as_deref() {
+        FixedColumn::RawBytes => match envelope.raw_hex.as_deref() {
             Some(text) => FlatValue::Bytes(decode_hex(text)?),
             None => FlatValue::Null,
         },
@@ -875,14 +875,14 @@ fn fixed_value(column: FixedColumn, envelope: &Envelope) -> Result<FlatValue, St
 fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
     let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
     if !remainder.is_empty() {
-        return Err(format!("raw_block_hex has odd length {}", text.len()));
+        return Err(format!("raw_hex has odd length {}", text.len()));
     }
     pairs
         .iter()
         .map(|pair| {
             let digits = std::str::from_utf8(pair).map_err(|error| error.to_string())?;
             if !digits.chars().all(|digit| digit.is_ascii_hexdigit()) {
-                return Err(format!("raw_block_hex has a non-hex pair {digits:?}"));
+                return Err(format!("raw_hex has a non-hex pair {digits:?}"));
             }
             u8::from_str_radix(digits, 16).map_err(|error| error.to_string())
         })

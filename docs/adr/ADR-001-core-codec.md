@@ -322,6 +322,7 @@ Changes from the brief's example, each with its reason:
 - **Both spans are added:** `block_span` and `byte_span`, each counted in captured-frame bytes, so 42 is the first UDP payload byte on Ethernet/IPv4.
 - **Leaves keep their raw value.**
 - **`edition_confidence` is a constant 1.0** with edition `"2.4"` assumed, not detected. Work Order 2 replaces it with the edition fingerprinter.
+- `raw_hex` holds only the envelope's own bytes, the bytes of `byte_span`: the record for a record envelope, the faulty span for a block fault, null for a frame fault. Repeating the whole block in every record envelope made output grow with the square of the records per block (addendum 7).
 
 ```json
 {
@@ -329,7 +330,7 @@ Changes from the brief's example, each with its reason:
   "$id": "https://github.com/tokyokoolkar-sys/flightmind-planb/schemas/envelope-1.0.0.schema.json",
   "title": "FlightMind Canonical Record Envelope 1.0.0",
   "type": "object", "additionalProperties": false,
-  "required": ["envelope_version", "provenance", "asterix", "health", "raw_block_hex"],
+  "required": ["envelope_version", "provenance", "asterix", "health", "raw_hex"],
   "properties": {
     "envelope_version": { "const": "1.0.0" },
     "provenance": {
@@ -370,7 +371,7 @@ Changes from the brief's example, each with its reason:
         "faults": { "type": "array", "items": { "$ref": "#/$defs/fault" } }
       }
     },
-    "raw_block_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" }
+    "raw_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" }
   },
   "$defs": {
     "span": { "type": ["object", "null"], "additionalProperties": false, "required": ["start", "length"],
@@ -432,11 +433,12 @@ Changes from the brief's example, each with its reason:
 - Warnings on `OK` records are counted in `summary.json` only, so a file full of warnings does not produce gigabytes of output.
 - `--envelopes <file>` writes every envelope. It is opt-in: at about 1.5 KB per record (estimate), 10M records would be about 15 GB.
 - Info faults (`INFO_SKIPPED_CATEGORY`, `INFO_SKIPPED_LINKTYPE`) and `WARN_TRAILING_PADDING` produce no envelope; they are counted in `summary.json`.
+- Envelopes are written to their files as they are made. No list of envelopes is kept for a frame, so memory does not grow with the records in a frame. A block's decoded records are held until the block ends, because a later failure turns earlier records RECOVERED (addendum 7).
 
 ### Flat columnar mapping (Parquet / Arrow)
 
 - One row per envelope.
-- Parquet is analysis-only. Re-encoding always starts from `raw_block` plus the record's byte span, never from Parquet columns.
+- Parquet is analysis-only. Re-encoding always starts from `raw_bytes` (the record's own bytes), never from the decoded Parquet columns.
 - The column list is produced by `flat_columns(&RegisteredSpec) -> Vec<ColumnDef>` in `flat.rs`, so it follows the spec instead of being typed by hand. `flatten(&[ColumnDef], &Envelope) -> Result<Vec<FlatValue>, FlatError>` gives one dense row per envelope: cell `i` belongs to column `i`.
 
 | Group | Columns (Arrow type) |
@@ -444,7 +446,7 @@ Changes from the brief's example, each with its reason:
 | Provenance | `envelope_version` utf8-dict; `source_file` utf8-dict; `frame_index` uint64; `block_index_in_frame` uint16?; `record_index_in_block` uint16?; `pcap_ts_ns` timestamp(ns, UTC); `src_ip`, `dst_ip` utf8-dict?; `src_port`, `dst_port` uint16?; `protocol` utf8-dict?; `block_start`, `block_length`, `byte_start`, `byte_length` uint32? |
 | ASTERIX summary | `category` uint8?; `edition`, `ref_edition` utf8-dict?; `edition_confidence` float32?; `spec_source`, `spec_rev` utf8-dict?; `sac`, `sic` uint8?; `tod_seconds` float64?; `tod_source` utf8-dict? |
 | Health | `status` utf8-dict; `fault_count` uint16; `first_fault_code` utf8-dict?; `faults_json` utf8 |
-| Raw | `raw_block` binary? (not hex) |
+| Raw | `raw_bytes` binary (the bytes of byte_span) |
 | Item leaves | `i021_<item>_<sub>[_<sub>…]`, lowercase, e.g. `i021_130_lat`, `i021_040_atp`, `i021_re_bps_bps`. Quantity → float64. Raw, Integer and Table → int64 (uint64 for unsigned values over 63 bits). String → utf8. All nullable. |
 | Not flattened | Repetitive items become `i021_<item>_json` utf8 (`i021_110_tid_json`, `i021_250_json`). SP becomes `i021_sp_hex` utf8, or flattened with an `i021_sp_<overlayid>_` prefix when an overlay is active. |
 
