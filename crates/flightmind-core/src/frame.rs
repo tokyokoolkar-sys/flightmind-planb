@@ -170,6 +170,12 @@ impl<'a> FrameReader<'a> {
         &self.header
     }
 
+    /// Byte offset in the input just past the last block read. Only the bytes the reader has
+    /// consumed count, so after `next` returns a frame this is the end of that frame.
+    pub fn position(&self) -> u64 {
+        u64::try_from(self.blocks.consumed()).unwrap_or(u64::MAX)
+    }
+
     fn fail(&mut self, fault: Fault) -> Option<Result<Frame, Fault>> {
         self.finished = true;
         Some(Err(fault))

@@ -8,7 +8,7 @@
 //! Envelopes are written to their files as they are made; nothing is collected per frame.
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -57,6 +57,53 @@ pub struct CleanOptions {
     pub max_envelope_bytes: Option<u64>,
 }
 
+/// The frames to decode in an extract run. Both ends are frame indexes, counted from 0, and both
+/// are inclusive. `last` of None means the last frame of the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRange {
+    pub first: u64,
+    pub last: Option<u64>,
+}
+
+/// Why the frame region of an extract run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionEnd {
+    /// The frame at `last_frame_requested` was decoded and reading stopped there.
+    LastFrame,
+    /// The input ended before the requested last frame.
+    Eof,
+    /// A file-level fault stopped reading before the region ended.
+    StopFault,
+}
+
+/// What an extract run decoded. Written as the `region` field of `run.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub first_frame_requested: u64,
+    pub last_frame_requested: Option<u64>,
+    /// Index of the first decoded frame.
+    pub first_frame: Option<u64>,
+    /// Index of the last decoded frame.
+    pub last_frame: Option<u64>,
+    /// Frames before `first_frame_requested`, read and not decoded.
+    pub frames_skipped: u64,
+    /// File offset of the first decoded frame.
+    pub start_offset: Option<u64>,
+    /// Byte position just after the last decoded frame. The input length at eof, and the stop
+    /// fault's file offset on a stop fault.
+    pub end_offset: Option<u64>,
+    /// `pcap_ts_ns` of the first decoded frame, as a decimal string.
+    pub first_ts_ns: Option<String>,
+    /// `pcap_ts_ns` of the last decoded frame, as a decimal string.
+    pub last_ts_ns: Option<String>,
+    pub ended_at: RegionEnd,
+    pub input_bytes: u64,
+    /// SHA-256 hex of the input bytes from `start_offset` to `end_offset`. None when no frame was
+    /// decoded.
+    pub sha256: Option<String>,
+}
+
 /// The counters of one run, written as `summary.json` and as the top part of `run.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSummary {
@@ -83,6 +130,9 @@ pub struct RunSummary {
     pub faults_output: FaultsOutput,
     /// Byte budget counts of envelopes.ndjson. None when no envelopes file was written.
     pub envelopes_output: Option<EnvelopesOutput>,
+    /// The decoded frame region of an extract run. None for a clean run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
 }
 
 /// What happened to the envelopes sent to faults.jsonl. Every envelope offered is counted once,
@@ -162,6 +212,10 @@ pub enum PipelineError {
     },
     #[error("consistency check failed: {0}")]
     Internal(String),
+    #[error("--first-frame {first} is after --last-frame {last}")]
+    RegionInvalid { first: u64, last: u64 },
+    #[error("--first-frame {first} is past the last frame; the input has {frames_in_file} frames")]
+    RegionOutOfRange { first: u64, frames_in_file: u64 },
 }
 
 impl PipelineError {
@@ -172,7 +226,9 @@ impl PipelineError {
             | PipelineError::OutputIsInput { .. }
             | PipelineError::OutputExists { .. }
             | PipelineError::OutputClash { .. }
-            | PipelineError::Overlay(_) => 2,
+            | PipelineError::Overlay(_)
+            | PipelineError::RegionInvalid { .. }
+            | PipelineError::RegionOutOfRange { .. } => 2,
             PipelineError::Io { .. } | PipelineError::Internal(_) => 1,
         }
     }
@@ -199,6 +255,36 @@ pub fn run_clean(
     out_dir: &Path,
     opts: &CleanOptions,
 ) -> Result<RunSummary, PipelineError> {
+    run(input, out_dir, opts, None)
+}
+
+/// Decodes the frames of `range` from `input` and writes the clean outputs for them into `out_dir`.
+/// Frames outside the range are read and counted, but not written. A range whose last frame is
+/// before its first frame fails with `RegionInvalid`, before `out_dir` is created.
+pub fn run_extract(
+    input: &Path,
+    out_dir: &Path,
+    opts: &CleanOptions,
+    range: FrameRange,
+) -> Result<RunSummary, PipelineError> {
+    if let Some(last) = range.last {
+        if last < range.first {
+            return Err(PipelineError::RegionInvalid {
+                first: range.first,
+                last,
+            });
+        }
+    }
+    run(input, out_dir, opts, Some(range))
+}
+
+/// The body of [`run_clean`] and [`run_extract`]. A `range` of None decodes the whole input.
+fn run(
+    input: &Path,
+    out_dir: &Path,
+    opts: &CleanOptions,
+    range: Option<FrameRange>,
+) -> Result<RunSummary, PipelineError> {
     let started = Instant::now();
     let input_bytes = input_len(input)?;
     fs::create_dir_all(out_dir).map_err(|err| io_at(out_dir, err))?;
@@ -219,14 +305,20 @@ pub fn run_clean(
         max_fault_bytes,
         outputs.envelopes.is_some().then_some(max_envelope_bytes),
     );
-    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts);
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts, range);
     let stop = pipeline.read(opened)?;
     let Pipeline {
-        mut counts, sinks, ..
+        mut counts,
+        sinks,
+        region,
+        ..
     } = pipeline;
     sinks.fill(&mut counts);
     // The summary is checked before any output is renamed, so a failed check leaves no run.json.
-    let summary = summarize(counts, stop, input_bytes, &registry, started)?;
+    let mut summary = summarize(counts, stop, input_bytes, &registry, started)?;
+    if let Some(range) = range {
+        summary.region = Some(region_of(region, range, input, input_bytes)?);
+    }
     let written = sinks.finish(opts.force)?;
 
     let mut outputs_record = BTreeMap::new();
@@ -237,9 +329,14 @@ pub fn run_clean(
     write_atomic(&outputs.summary, &summary_bytes, opts.force)?;
     outputs_record.insert(SUMMARY_NAME.to_string(), record_of(&summary_bytes));
 
+    // An extract run does not hash the whole input: its region hash covers only the decoded bytes.
+    let input_record = match range {
+        Some(_) => None,
+        None => Some(sha256_file(input)?),
+    };
     let manifest = Manifest {
         run: &summary,
-        input: sha256_file(input)?,
+        input: input_record,
         outputs: outputs_record,
     };
     let run_bytes = serde_json::to_vec_pretty(&manifest).map_err(internal)?;
@@ -261,7 +358,7 @@ pub fn run_decode(input: &Path, ndjson: &Path) -> Result<RunSummary, PipelineErr
     // Decode has no byte budget: every envelope is written, so no line is refused.
     let sinks = Sinks::for_decode(ndjson, u64::MAX)?;
     let counts = Counts::new(u64::MAX, Some(u64::MAX));
-    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts);
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts, None);
     let stop = pipeline.read(opened)?;
     let Pipeline {
         mut counts, sinks, ..
@@ -501,6 +598,36 @@ struct Pipeline<'a> {
     lines: FrameLines,
     /// Scratch buffer for one serialised envelope. Cleared before each envelope, so it holds at most one line.
     line: Vec<u8>,
+    /// The frames to decode, or None to decode every frame.
+    range: Option<FrameRange>,
+    region: RegionTrack,
+}
+
+/// What the reader saw of an extract run's frame region. Filled in while the frames are read.
+#[derive(Default)]
+struct RegionTrack {
+    first_frame: Option<u64>,
+    last_frame: Option<u64>,
+    frames_skipped: u64,
+    start_offset: Option<u64>,
+    first_ts_ns: Option<u64>,
+    last_ts_ns: Option<u64>,
+    /// Byte position just after the last decoded frame, or the stop fault's offset.
+    end_offset: Option<u64>,
+    ended_at: Option<RegionEnd>,
+}
+
+impl RegionTrack {
+    /// Records a decoded frame. The first one sets the start of the region.
+    fn decoded(&mut self, frame: &Frame) {
+        if self.first_frame.is_none() {
+            self.first_frame = Some(frame.index);
+            self.start_offset = Some(frame.file_offset);
+            self.first_ts_ns = Some(frame.ts_ns);
+        }
+        self.last_frame = Some(frame.index);
+        self.last_ts_ns = Some(frame.ts_ns);
+    }
 }
 
 /// What the reader gave for one run: a reader, or the fault that refused the file.
@@ -516,6 +643,7 @@ impl<'a> Pipeline<'a> {
         linktype: i32,
         sinks: Sinks,
         counts: Counts,
+        range: Option<FrameRange>,
     ) -> Self {
         let name = input.file_name().unwrap_or(input.as_os_str());
         Pipeline {
@@ -526,31 +654,73 @@ impl<'a> Pipeline<'a> {
             counts,
             lines: FrameLines::default(),
             line: Vec::new(),
+            range,
+            region: RegionTrack::default(),
         }
     }
 
     /// Processes every frame. Returns the file-level fault that stopped reading, if any.
     fn read(&mut self, opened: Opened) -> Result<Option<Fault>, PipelineError> {
         let stop = match opened {
-            Opened::Reader(reader) => {
-                let mut stop = None;
-                for item in reader {
-                    match item {
-                        Ok(frame) => self.frame(&frame)?,
-                        Err(fault) => {
-                            stop = Some(fault);
-                            break;
-                        }
-                    }
-                }
-                stop
+            Opened::Reader(reader) => self.read_frames(reader)?,
+            Opened::Refused(fault) => {
+                self.region.ended_at = Some(RegionEnd::StopFault);
+                self.region.end_offset = fault.file_offset;
+                Some(fault)
             }
-            Opened::Refused(fault) => Some(fault),
         };
         if let Some(fault) = &stop {
             self.count_code(fault);
         }
+        if let Some(range) = self.range {
+            // Nothing decoded and no stop: the first requested frame is past the end of the input.
+            if stop.is_none() && self.region.first_frame.is_none() {
+                return Err(PipelineError::RegionOutOfRange {
+                    first: range.first,
+                    frames_in_file: self
+                        .region
+                        .frames_skipped
+                        .saturating_add(self.counts.frames_in),
+                });
+            }
+        }
         Ok(stop)
+    }
+
+    /// Reads frames until the input ends, a fault stops reading, or the last requested frame has
+    /// been decoded. Returns the stop fault, if any, and records how the region ended.
+    fn read_frames(
+        &mut self,
+        mut reader: FrameReader<'static>,
+    ) -> Result<Option<Fault>, PipelineError> {
+        while let Some(item) = reader.next() {
+            let frame = match item {
+                Ok(frame) => frame,
+                Err(fault) => {
+                    self.region.ended_at = Some(RegionEnd::StopFault);
+                    self.region.end_offset = fault.file_offset;
+                    return Ok(Some(fault));
+                }
+            };
+            match self.range {
+                None => self.frame(&frame)?,
+                Some(range) => {
+                    if frame.index < range.first {
+                        bump(&mut self.region.frames_skipped);
+                        continue;
+                    }
+                    self.region.decoded(&frame);
+                    self.frame(&frame)?;
+                    if range.last == Some(frame.index) {
+                        self.region.ended_at = Some(RegionEnd::LastFrame);
+                        self.region.end_offset = Some(reader.position());
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        self.region.ended_at = Some(RegionEnd::Eof);
+        Ok(None)
     }
 
     fn frame(&mut self, frame: &Frame) -> Result<(), PipelineError> {
@@ -823,6 +993,7 @@ fn summarize(
         stop_fault: stop,
         faults_output: counts.faults_out,
         envelopes_output: counts.envelopes_file.then_some(counts.envelopes_out),
+        region: None,
     })
 }
 
@@ -869,7 +1040,8 @@ fn check_output_counts(counts: &Counts) -> Result<(), PipelineError> {
 struct Manifest<'a> {
     #[serde(flatten)]
     run: &'a RunSummary,
-    input: FileRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<FileRecord>,
     outputs: BTreeMap<String, FileRecord>,
 }
 
@@ -1074,6 +1246,78 @@ fn sha256_file(path: &Path) -> Result<FileRecord, PipelineError> {
         bytes,
         sha256: hex(&hasher.finalize()),
     })
+}
+
+/// Builds the `region` record of an extract run from what the reader saw. The hash covers the
+/// input bytes that the decoded frames span.
+fn region_of(
+    track: RegionTrack,
+    range: FrameRange,
+    input: &Path,
+    input_bytes: u64,
+) -> Result<Region, PipelineError> {
+    let ended_at = track.ended_at.ok_or_else(|| {
+        PipelineError::Internal("the end of the frame region was not recorded".to_string())
+    })?;
+    let end_offset = match ended_at {
+        RegionEnd::Eof => Some(input_bytes),
+        RegionEnd::LastFrame | RegionEnd::StopFault => track.end_offset,
+    };
+    let sha256 = match (track.start_offset, end_offset) {
+        (Some(start), Some(end)) => {
+            let length = end.checked_sub(start).ok_or_else(|| {
+                PipelineError::Internal(format!(
+                    "region end {end} is before its start {start} in {}",
+                    input.display()
+                ))
+            })?;
+            Some(sha256_range(input, start, length)?)
+        }
+        _ => None,
+    };
+    Ok(Region {
+        first_frame_requested: range.first,
+        last_frame_requested: range.last,
+        first_frame: track.first_frame,
+        last_frame: track.last_frame,
+        frames_skipped: track.frames_skipped,
+        start_offset: track.start_offset,
+        end_offset,
+        first_ts_ns: track.first_ts_ns.map(|ts| ts.to_string()),
+        last_ts_ns: track.last_ts_ns.map(|ts| ts.to_string()),
+        ended_at,
+        input_bytes,
+        sha256,
+    })
+}
+
+/// SHA-256 hex of `length` bytes of `path` starting at `offset`. Only that range is read. Fails
+/// when the file ends before `length` bytes.
+fn sha256_range(path: &Path, offset: u64, length: u64) -> Result<String, PipelineError> {
+    let mut file = File::open(path).map_err(|err| io_at(path, err))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| io_at(path, err))?;
+    let mut limited = file.take(length);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; HASH_BUF_BYTES];
+    let mut hashed: u64 = 0;
+    loop {
+        let read = match limited.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_at(path, err)),
+        };
+        hasher.update(buf.get(..read).unwrap_or(&[]));
+        hashed = hashed.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+    }
+    if hashed != length {
+        return Err(PipelineError::Internal(format!(
+            "{} has {hashed} bytes from offset {offset}, expected {length}",
+            path.display()
+        )));
+    }
+    Ok(hex(&hasher.finalize()))
 }
 
 fn write_frame(sink: &mut Option<Sink<PcapOut>>, frame: &Frame) -> Result<(), PipelineError> {

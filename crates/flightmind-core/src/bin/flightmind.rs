@@ -3,7 +3,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use flightmind_core::clean::{
-    load_registry, run_clean, run_decode, CleanOptions, PipelineError, RunSummary,
+    load_registry, run_clean, run_decode, run_extract, CleanOptions, FrameRange, PipelineError,
+    RegionEnd, RunSummary,
 };
 
 /// Exit code for a run that stopped on a file-level fault. The outputs exist, but `run.json`
@@ -34,6 +35,36 @@ enum Command {
         /// Output directory. Created when missing.
         #[arg(long)]
         out: PathBuf,
+        /// Directory of `*.overlay.json` files to load.
+        #[arg(long)]
+        overlay_dir: Option<PathBuf>,
+        /// Also write every envelope to this NDJSON file.
+        #[arg(long)]
+        envelopes: Option<PathBuf>,
+        /// Replace outputs that already exist.
+        #[arg(long)]
+        force: bool,
+        /// Largest size of faults.jsonl in bytes. Default 1073741824 (1 GB).
+        #[arg(long, value_name = "BYTES")]
+        max_fault_bytes: Option<u64>,
+        /// Largest size of envelopes.ndjson in bytes. Default 1073741824 (1 GB).
+        #[arg(long, value_name = "BYTES")]
+        max_envelope_bytes: Option<u64>,
+    },
+    /// Sort only the frames from `--first-frame` to `--last-frame` of a recording into clean and
+    /// quarantined outputs.
+    Extract {
+        /// Recording to read, in classic pcap or pcapng format.
+        input: PathBuf,
+        /// Output directory. Created when missing.
+        #[arg(long)]
+        out: PathBuf,
+        /// First frame index to decode, counted from 0.
+        #[arg(long, value_name = "N")]
+        first_frame: u64,
+        /// Last frame index to decode, inclusive. Without it the region runs to the end of the file.
+        #[arg(long, value_name = "N")]
+        last_frame: Option<u64>,
         /// Directory of `*.overlay.json` files to load.
         #[arg(long)]
         overlay_dir: Option<PathBuf>,
@@ -109,6 +140,51 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             let summary = run_clean(&input, &out, &opts)?;
             println!("{}", to_json(&summary)?);
             if summary.complete {
+                Ok(budget_exit(&summary, opts.envelopes.as_deref()))
+            } else {
+                eprintln!(
+                    "flightmind: run stopped at a file-level fault; see stop_fault in run.json"
+                );
+                Ok(EXIT_INCOMPLETE)
+            }
+        }
+        Command::Extract {
+            input,
+            out,
+            first_frame,
+            last_frame,
+            overlay_dir,
+            envelopes,
+            force,
+            max_fault_bytes,
+            max_envelope_bytes,
+        } => {
+            let opts = CleanOptions {
+                force,
+                overlay_dir,
+                envelopes,
+                max_fault_bytes,
+                max_envelope_bytes,
+            };
+            let range = FrameRange {
+                first: first_frame,
+                last: last_frame,
+            };
+            let summary = run_extract(&input, &out, &opts, range)?;
+            println!("{}", to_json(&summary)?);
+            if summary.complete {
+                if let Some(region) = &summary.region {
+                    let ends_early = region.ended_at == RegionEnd::Eof
+                        && region.last_frame_requested.is_some_and(|requested| {
+                            region.last_frame.is_none_or(|last| requested > last)
+                        });
+                    if let (true, Some(requested)) = (ends_early, region.last_frame_requested) {
+                        eprintln!(
+                            "flightmind: region ends at frame {}, before --last-frame {requested}",
+                            region.last_frame.unwrap_or(0)
+                        );
+                    }
+                }
                 Ok(budget_exit(&summary, opts.envelopes.as_deref()))
             } else {
                 eprintln!(
