@@ -2,7 +2,7 @@
 //!
 //! The encoder writes the minimal FSPEC, the spares as stored, the extension count as stored,
 //! REP, and Explicit as L = content length + 1. The last byte of a record is padded with zero bits.
-use crate::bits::{BitError, BitWriter, FX_BIT};
+use crate::bits::{presence_bit, BitError, BitWriter, FX_BIT};
 use crate::codec::value::{Record, Value};
 use crate::spec::ir::{
     CategorySpec, ExplicitKind, Field, FspecKind, ItemDef, RegisteredSpec, RepKind, Variation,
@@ -205,7 +205,9 @@ fn write_fspec(
                 for bit in 0..7usize {
                     let index = octet.saturating_mul(7).saturating_add(bit);
                     if present.contains(&index) {
-                        byte |= 0x80u8 >> bit;
+                        if let Some(mask) = presence_bit(bit) {
+                            byte |= mask;
+                        }
                     }
                 }
                 if octet.saturating_add(1) < octets {
@@ -230,7 +232,9 @@ fn write_fspec(
                 for bit in 0..8usize {
                     let index = octet.saturating_mul(8).saturating_add(bit);
                     if present.contains(&index) {
-                        byte |= 0x80u8 >> bit;
+                        if let Some(mask) = presence_bit(bit) {
+                            byte |= mask;
+                        }
                     }
                 }
                 out.put(u64::from(byte), 8, path)?;

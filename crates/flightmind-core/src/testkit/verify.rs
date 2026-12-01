@@ -185,10 +185,14 @@ mod tests {
     use super::*;
 
     fn frame(index: u64, data: &[u8]) -> Frame {
+        let ts_ns = index.saturating_add(1_000);
+        let (ts_sec, ts_frac) = crate::frame::split_ns(ts_ns).unwrap_or((0, 0));
         Frame {
             index,
             file_offset: 0,
-            ts_ns: index.saturating_add(1_000),
+            ts_ns,
+            ts_sec,
+            ts_frac,
             linktype: 1,
             origlen: u32::try_from(data.len()).unwrap_or(u32::MAX),
             data: data.to_vec(),

@@ -9,7 +9,7 @@ Running `flightmind clean <input.pcap> --out <dir>` on any classic pcap or pcapn
 - It writes `clean.pcap` and `quarantine.pcap`. Together they hold every input frame exactly once. It also writes `faults.jsonl` with exact byte offsets for every fault.
 - A bad block never changes how any later block or frame decodes.
 - Every record marked `OK` has passed an encode-and-compare round trip.
-- All 12 fault classes in the fault table below are handled as specified.
+- All 16 fault classes are handled as specified. The fault table below lists F1 to F14, and ADR-001-addendum-3 adds F15 and F16.
 - No CAT021 item layout is written by hand. All of it comes from the pinned asterix-specs JSON or from a JSON overlay file.
 
 ## Design

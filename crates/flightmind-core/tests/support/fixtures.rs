@@ -80,10 +80,15 @@ pub fn udp_bytes(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 
 /// A frame with index `index`, carrying `data` in full.
 pub fn frame_of(index: u64, data: Vec<u8>) -> Result<Frame, Box<dyn Error>> {
+    let ts_ns = TS.saturating_add(index.saturating_mul(1_000_000));
+    let (ts_sec, ts_frac) =
+        flightmind_core::frame::split_ns(ts_ns).ok_or("timestamp does not fit")?;
     Ok(Frame {
         index,
         file_offset: 0,
-        ts_ns: TS.saturating_add(index.saturating_mul(1_000_000)),
+        ts_ns,
+        ts_sec,
+        ts_frac,
         linktype: 1,
         origlen: u32::try_from(data.len())?,
         data,

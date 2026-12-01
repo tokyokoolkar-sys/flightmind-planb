@@ -13,6 +13,17 @@
 //! The byte patterns are copied from `tests/support/fixtures.rs` and `tests/fault_classes.rs`.
 //! `--seed` shifts which fault class comes first and which record count comes first. Counts
 //! depend on the seed, but a given seed always gives the same file.
+//!
+//! The five fault classes, by the order of `fault_payload`, and the code each one gives in
+//! `summary.json` `faults_by_code` (checked by a direct run with seed 0 on 1 MiB):
+//! - class 0: LEN 0, below the three-byte header: `ERR_LEN_TOO_SMALL`.
+//! - class 1: LEN 64 with 33 bytes left in the payload, and no block after it: `ERR_LEN_OVERRUN`.
+//! - class 2: FX set on every FSPEC octet: `ERR_FSPEC_UNTERMINATED`.
+//! - class 3: an FSPEC of eight octets: `ERR_FSPEC_TOO_LONG`.
+//! - class 4: FRN 43 set: `ERR_FSPEC_UNDEFINED_FRN`.
+//!
+//! Each fault frame also holds good CAT021 blocks, except for class 1 (see `fault_payload`).
+//! CAT048 frames give `INFO_SKIPPED_CATEGORY`.
 #![deny(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -211,17 +222,18 @@ fn frame_for(index: u64, seed: u64) -> Result<(Vec<u8>, Kind), Box<dyn Error>> {
 }
 
 /// A UDP payload with one good CAT021 block, one bad block of fault class `class`, and one good
-/// block. The bad classes are the fault classes F3 to F7 of `tests/fault_classes.rs`.
+/// block. Class 1 is the exception: its bad block ends the payload, so no good block follows it.
+/// The bad classes are the fault classes F3 to F7 of `tests/fault_classes.rs`.
 fn fault_payload(class: u64) -> Result<Vec<u8>, Box<dyn Error>> {
     let good = block_of(&[GOOD_RECORD.as_slice()])?;
     let bad = match class {
         // F3: LEN 0, below the three-byte header.
         0 => vec![21, 0, 0, 7, 8],
-        // F4: LEN 64 declared, one record present.
+        // F4: LEN 64 declared, but the payload holds only the header and one record, 33 bytes.
         1 => {
             let mut bytes: Vec<u8> = vec![21, 0, 64];
             bytes.extend_from_slice(GOOD_RECORD.as_slice());
-            bytes
+            return Ok(join(&[good.as_slice(), bytes.as_slice()]));
         }
         // F5: FX set on every FSPEC octet.
         2 => raw_block(21, &[0x81; 4])?,
@@ -267,6 +279,38 @@ fn raw_block(cat: u8, body: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 /// The concatenation of `parts`. Copied from `tests/support/fixtures.rs`.
 fn join(parts: &[&[u8]]) -> Vec<u8> {
     parts.iter().flat_map(|part| part.iter().copied()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flightmind_core::clean::{run_clean, CleanOptions};
+
+    #[test]
+    fn one_mib_file_gives_len_overrun_in_faults_by_code() -> Result<(), Box<dyn Error>> {
+        let dir = env::temp_dir().join(format!("fm-gen-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let input = dir.join("big.pcap");
+        let opts = Options {
+            out: input.clone(),
+            target_bytes: 1 << 20,
+            seed: 0,
+        };
+        generate(&opts)?;
+
+        let summary = run_clean(&input, &dir.join("out"), &CleanOptions::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        let summary = summary?;
+
+        let overruns = summary.faults_by_code.get("ERR_LEN_OVERRUN").copied();
+        assert!(
+            overruns.unwrap_or(0) > 0,
+            "no ERR_LEN_OVERRUN in faults_by_code: {:?}",
+            summary.faults_by_code
+        );
+        Ok(())
+    }
 }
 
 /// An Ethernet / IPv4 / UDP frame to port 21 carrying `payload`. Copied from

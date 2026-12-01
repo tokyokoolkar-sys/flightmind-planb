@@ -676,19 +676,27 @@ fn input_len(input: &Path) -> Result<u64, PipelineError> {
 }
 
 /// Refuses outputs that would overwrite the input, that resolve to one file, or that already
-/// exist (unless `force`). The input check runs first and applies even with `force`.
+/// exist (unless `force`). Each final path and its `.partial` path count as outputs, because a run
+/// deletes leftover `.partial` files. The input check runs before any file is deleted, and it
+/// applies even with `force`.
 fn check_outputs(input: &Path, finals: &[PathBuf], force: bool) -> Result<(), PipelineError> {
-    let input_canon = fs::canonicalize(input).map_err(|err| io_at(input, err))?;
-    let mut seen: Vec<PathBuf> = Vec::with_capacity(finals.len());
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(finals.len().saturating_mul(2));
     for path in finals {
-        let target = canonical_target(path)?;
-        if target == input_canon {
-            return Err(PipelineError::OutputIsInput { path: path.clone() });
+        let partial = partial_path_of(path);
+        for candidate in [path, &partial] {
+            if names_input(input, candidate)? {
+                return Err(PipelineError::OutputIsInput {
+                    path: candidate.clone(),
+                });
+            }
+            let target = canonical_target(candidate)?;
+            if seen.contains(&target) {
+                return Err(PipelineError::OutputClash {
+                    path: candidate.clone(),
+                });
+            }
+            seen.push(target);
         }
-        if seen.contains(&target) {
-            return Err(PipelineError::OutputClash { path: path.clone() });
-        }
-        seen.push(target);
     }
     if !force {
         for path in finals {
@@ -698,6 +706,49 @@ fn check_outputs(input: &Path, finals: &[PathBuf], force: bool) -> Result<(), Pi
         }
     }
     Ok(())
+}
+
+/// True when `candidate` names the file `input`. The canonical paths are compared first. An existing
+/// candidate is then compared by `same_file`, which is case-insensitive on Windows, so a case
+/// variant of the input name (the same file on NTFS) is still refused.
+fn names_input(input: &Path, candidate: &Path) -> Result<bool, PipelineError> {
+    let input_canon = fs::canonicalize(input).map_err(|err| io_at(input, err))?;
+    if canonical_target(candidate)? == input_canon {
+        return Ok(true);
+    }
+    let exists = match fs::symlink_metadata(candidate) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(io_at(candidate, err)),
+    };
+    if !exists {
+        return Ok(false);
+    }
+    // A candidate that cannot be resolved (a dangling link) cannot be the input, which exists.
+    let Ok(existing) = fs::canonicalize(candidate) else {
+        return Ok(false);
+    };
+    if existing == input_canon {
+        return Ok(true);
+    }
+    same_file(&input_canon, &existing)
+}
+
+/// True when both canonical paths are the same file. Windows file identity (volume serial number
+/// and file index) is unstable in this toolchain, so the lowercase paths are compared. NTFS is
+/// case-insensitive, so two names that differ only in case name one file.
+#[cfg(windows)]
+fn same_file(a: &Path, b: &Path) -> Result<bool, PipelineError> {
+    Ok(a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+}
+
+/// True when both paths are the same file, by device and inode.
+#[cfg(not(windows))]
+fn same_file(a: &Path, b: &Path) -> Result<bool, PipelineError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta_a = fs::metadata(a).map_err(|err| io_at(a, err))?;
+    let meta_b = fs::metadata(b).map_err(|err| io_at(b, err))?;
+    Ok(meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino())
 }
 
 /// The canonical directory of `path` joined with its file name. The file itself may not exist yet.

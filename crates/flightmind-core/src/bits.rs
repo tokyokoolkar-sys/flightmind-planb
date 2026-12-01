@@ -6,6 +6,15 @@ use thiserror::Error;
 /// The FX (field extension) flag: bit 0 of an octet.
 pub const FX_BIT: u8 = 0x01;
 
+/// The presence bit of position `index` in one FSPEC octet. Position 0 is the most significant
+/// bit (0x80), position 7 is the bit before FX (0x01). None for any position of 8 or more.
+pub(crate) fn presence_bit(index: usize) -> Option<u8> {
+    const FIRST_PRESENCE_BIT: u8 = 0x80;
+    u8::try_from(index)
+        .ok()
+        .and_then(|shift| FIRST_PRESENCE_BIT.checked_shr(u32::from(shift)))
+}
+
 #[derive(Debug, PartialEq, Error)]
 pub enum BitError {
     #[error("need {need_bits} bits but only {have_bits} remain")]
@@ -206,6 +215,15 @@ mod tests {
         assert_eq!(reader.bit_pos(), 4);
         assert_eq!(reader.read_bits(4)?, 0xF);
         Ok(())
+    }
+
+    #[test]
+    fn presence_bit_is_msb_first_and_none_past_eight() {
+        assert_eq!(presence_bit(0), Some(0x80));
+        assert_eq!(presence_bit(6), Some(0x02));
+        assert_eq!(presence_bit(7), Some(0x01));
+        assert_eq!(presence_bit(8), None);
+        assert_eq!(presence_bit(usize::MAX), None);
     }
 
     #[test]

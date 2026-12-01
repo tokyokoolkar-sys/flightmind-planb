@@ -21,7 +21,7 @@ Status: approved by Kool with the three picks below. Build not started.
 - Outputs are written as `<name>.partial`.
 - `run.json` is written last and marks a complete run. It holds counts, input size and SHA-256, and each output's SHA-256.
 - Rename order on success: `faults.jsonl`, `quarantine.pcap`, `clean.pcap`, then `run.json`.
-- A crash leaves no `run.json`. A rerun truncates the partial files and starts again (about 1 to 3 minutes for 2 GB, estimate).
+- A run that crashed after some renames leaves final outputs without `run.json`. A rerun without `--force` refuses (exit 2) and names the existing file; `--force` replaces them. A full run takes about 1 to 3 minutes for 2 GB (estimate).
 
 (d) Batching is not needed at 2 GB or beyond. Offsets must be u64 everywhere.
 

@@ -10,6 +10,9 @@ use crate::envelope::Envelope;
 
 const PARTIAL_SUFFIX: &str = ".partial";
 
+/// Write buffer size. Lines are written one at a time, so a large buffer saves many small writes.
+const WRITE_BUFFER_BYTES: usize = 1 << 20;
+
 pub struct EnvelopeWriter {
     writer: BufWriter<File>,
     partial_path: PathBuf,
@@ -25,7 +28,7 @@ impl EnvelopeWriter {
             .create_new(true)
             .open(&partial_path)?;
         Ok(EnvelopeWriter {
-            writer: BufWriter::new(file),
+            writer: BufWriter::with_capacity(WRITE_BUFFER_BYTES, file),
             partial_path,
             final_path: final_path.to_path_buf(),
         })

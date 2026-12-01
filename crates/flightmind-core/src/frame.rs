@@ -33,6 +33,10 @@ const DEFAULT_SNAPLEN: u32 = 262_144;
 /// Timestamp units per second when an interface has no if_tsresol option (microseconds).
 const DEFAULT_TSRESOL_UNITS: u64 = 1_000_000;
 
+/// Most interfaces one pcapng section may describe. A section with more is refused as corrupt, so
+/// the interface list has a fixed bound.
+const MAX_INTERFACES: usize = 65_536;
+
 /// Block types of the obsolete pcapng Packet Block. Both are refused as corrupt.
 const OBSOLETE_PACKET_BLOCK: u32 = 0x0000_0002;
 const OBSOLETE_PACKET_BLOCK_ALT: u32 = 0x0200_0000;
@@ -62,6 +66,13 @@ pub struct Frame {
     pub file_offset: u64,
     /// Nanoseconds since the Unix epoch. At most 4_294_971_589_967_295_000 (classic pcap with ts_sec and ts_frac both u32::MAX), so it always has 19 digits or fewer, as envelope-1.0.0 requires.
     pub ts_ns: u64,
+    /// Whole seconds, as the record header stores them: the field as read for a classic input,
+    /// and `ts_ns` split by [`split_ns`] for a pcapng input.
+    pub ts_sec: u32,
+    /// The fraction of the second, in the unit of the file header: microseconds when the file has
+    /// microsecond timestamps, nanoseconds otherwise. For a pcapng input, the nanoseconds of
+    /// `ts_ns`. For every frame, `ts_ns` is `ts_sec` times 10^9 plus `ts_frac` times the unit.
+    pub ts_frac: u32,
     pub linktype: i32,
     pub origlen: u32,
     pub data: Vec<u8>,
@@ -383,6 +394,14 @@ fn units_per_sec_of(code: u8) -> Option<u64> {
     }
 }
 
+/// Splits nanoseconds since the Unix epoch into whole seconds and the nanoseconds within the second.
+/// None when the seconds do not fit in u32.
+pub fn split_ns(ts_ns: u64) -> Option<(u32, u32)> {
+    let sec = u32::try_from(ts_ns.checked_div(NANOS_PER_SEC)?).ok()?;
+    let frac = u32::try_from(ts_ns.checked_rem(NANOS_PER_SEC)?).ok()?;
+    Some((sec, frac))
+}
+
 /// Nanoseconds since the Unix epoch for a timestamp in the interface's units. Floors the result.
 /// None when the value is outside 0 to u32::MAX seconds plus 999_999_999 ns.
 fn ts_ns_of(iface: &Iface, ts_high: u32, ts_low: u32) -> Option<u64> {
@@ -420,6 +439,12 @@ fn ng_block(
             Ok(None)
         }
         Block::InterfaceDescription(idb) => {
+            if interfaces.len() >= MAX_INTERFACES {
+                return Err(corrupt(
+                    file_offset,
+                    format!("section has more than {MAX_INTERFACES} interfaces"),
+                ));
+            }
             interfaces.push(iface_of(idb, file_offset)?);
             Ok(None)
         }
@@ -442,10 +467,18 @@ fn ng_block(
                     format!("packet {index} has a timestamp outside the supported range"),
                 )
             })?;
+            let (ts_sec, ts_frac) = split_ns(ts_ns).ok_or_else(|| {
+                corrupt(
+                    file_offset,
+                    format!("packet {index} has a timestamp outside the supported range"),
+                )
+            })?;
             Ok(Some(Frame {
                 index,
                 file_offset: record_offset,
                 ts_ns,
+                ts_sec,
+                ts_frac,
                 linktype: iface.linktype,
                 origlen: epb.origlen,
                 data: epb.packet_data().to_vec(),
@@ -470,6 +503,8 @@ fn ng_block(
                 index,
                 file_offset: record_offset,
                 ts_ns: 0,
+                ts_sec: 0,
+                ts_frac: 0,
                 linktype: iface.linktype,
                 origlen: spb.origlen,
                 data: data.to_vec(),
@@ -516,6 +551,8 @@ fn frame_from_record(
         index,
         file_offset: record_offset,
         ts_ns,
+        ts_sec,
+        ts_frac,
         linktype: header.linktype,
         origlen,
         data: data.to_vec(),
@@ -829,6 +866,8 @@ mod tests {
             index: 0,
             file_offset: 0,
             ts_ns: 0,
+            ts_sec: 0,
+            ts_frac: 0,
             linktype,
             origlen: u32::try_from(data.len())?,
             data,
@@ -974,10 +1013,14 @@ mod tests {
         .map(|(i, (ts_ns, len, file_offset))| {
             let mut data = udp_frame_bytes(&PAYLOAD)?;
             data.resize(len, 0);
+            let (ts_sec, ts_frac) =
+                split_ns(ts_ns).ok_or("timestamp does not fit in u32 seconds")?;
             Ok(Frame {
                 index: u64::try_from(i)?,
                 file_offset,
                 ts_ns,
+                ts_sec,
+                ts_frac,
                 linktype: LINKTYPE_ETHERNET,
                 origlen: u32::try_from(len)?,
                 data,
@@ -1013,6 +1056,52 @@ mod tests {
         let _ = fs::remove_file(&first);
         let _ = fs::remove_file(&second);
         assert!(identical, "re-written file differs from the original bytes");
+        Ok(())
+    }
+
+    /// A pcapng section with a Section Header Block and `count` Interface Description Blocks.
+    fn pcapng_section_with_interfaces(count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        // Section Header Block, 28 bytes: little-endian byte order, version 1.0, unknown length.
+        out.extend_from_slice(&0x0A0D_0D0A_u32.to_le_bytes());
+        out.extend_from_slice(&28_u32.to_le_bytes());
+        out.extend_from_slice(&0x1A2B_3C4D_u32.to_le_bytes());
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(-1_i64).to_le_bytes());
+        out.extend_from_slice(&28_u32.to_le_bytes());
+        for _ in 0..count {
+            // Interface Description Block, 20 bytes: Ethernet, snaplen 0, no options.
+            out.extend_from_slice(&1_u32.to_le_bytes());
+            out.extend_from_slice(&20_u32.to_le_bytes());
+            out.extend_from_slice(&1_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            out.extend_from_slice(&20_u32.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn ng_refuses_the_65537th_interface_and_keeps_the_first_65536() -> TestResult {
+        const LIMIT: usize = 65_536;
+        let accepted = FrameReader::new(Cursor::new(pcapng_section_with_interfaces(LIMIT)))
+            .map_err(|fault| format!("{fault:?}"))?;
+        let items: Vec<Result<Frame, Fault>> = accepted.collect();
+        assert!(items.is_empty(), "65536 interfaces gave {items:?}");
+
+        let refused = FrameReader::new(Cursor::new(pcapng_section_with_interfaces(LIMIT + 1)))
+            .map_err(|fault| format!("{fault:?}"))?;
+        let fault = match refused.into_iter().next() {
+            Some(Err(fault)) => fault,
+            other => {
+                return Err(format!("65537 interfaces: expected a fault, got {other:?}").into())
+            }
+        };
+        assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt);
+        assert_eq!(fault.action_taken, Action::None);
+        // The 65537th block starts after the section header and the 65536 blocks before it.
+        assert_eq!(fault.file_offset, Some(28 + 20 * u64::try_from(LIMIT)?));
         Ok(())
     }
 

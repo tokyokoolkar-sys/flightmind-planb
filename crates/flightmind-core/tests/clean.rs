@@ -68,10 +68,14 @@ fn tcp_frame(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 fn frame_of(index: u64, data: Vec<u8>, ts_ns: u64) -> Result<Frame, Box<dyn Error>> {
+    let (ts_sec, ts_frac) =
+        flightmind_core::frame::split_ns(ts_ns).ok_or("timestamp does not fit")?;
     Ok(Frame {
         index,
         file_offset: 0,
         ts_ns,
+        ts_sec,
+        ts_frac,
         linktype: 1,
         origlen: u32::try_from(data.len())?,
         data,
@@ -339,6 +343,114 @@ fn clean_refuses_output_equal_to_input() -> TestResult {
     assert_eq!(sha256_hex(&input)?, input_hash);
     assert!(partial_files(&scratch.0)?.is_empty());
     assert!(!scratch.0.join("run.json").exists());
+    Ok(())
+}
+
+#[test]
+fn clean_refuses_input_named_as_a_partial_output() -> TestResult {
+    let scratch = Scratch::new("clean_refuses_input_named_as_a_partial_output");
+    let out = scratch.0.join("out");
+    fs::create_dir_all(&out)?;
+    let input = out.join("clean.pcap.partial");
+    write_three_frames(&input)?;
+    let input_hash = sha256_hex(&input)?;
+
+    let err = match run_clean(&input, &out, &CleanOptions::default()) {
+        Err(err) => err,
+        Ok(_) => return Err("run_clean accepted the input as an output".into()),
+    };
+
+    assert!(matches!(err, PipelineError::OutputIsInput { .. }));
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(sha256_hex(&input)?, input_hash);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn clean_refuses_case_variant_of_an_output_name_with_force() -> TestResult {
+    let scratch = Scratch::new("clean_refuses_case_variant_of_an_output_name_with_force");
+    let out = scratch.0.join("out");
+    fs::create_dir_all(&out)?;
+    let input = out.join("CLEAN.PCAP");
+    write_three_frames(&input)?;
+    let input_hash = sha256_hex(&input)?;
+
+    let forced = CleanOptions {
+        force: true,
+        ..CleanOptions::default()
+    };
+    let result = run_clean(&input, &out, &forced);
+
+    assert!(matches!(result, Err(PipelineError::OutputIsInput { .. })));
+    assert_eq!(sha256_hex(&input)?, input_hash);
+    Ok(())
+}
+
+/// A classic little-endian microsecond file with the given records. Each record is
+/// (ts_sec, ts_usec, bytes), with the fields written as given.
+fn classic_micro_file(records: &[(u32, u32, Vec<u8>)]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xa1b2_c3d4_u32.to_le_bytes());
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&4_u16.to_le_bytes());
+    out.extend_from_slice(&0_i32.to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&65_535_u32.to_le_bytes());
+    out.extend_from_slice(&1_u32.to_le_bytes());
+    for (ts_sec, ts_usec, data) in records {
+        let len = u32::try_from(data.len())?;
+        out.extend_from_slice(&ts_sec.to_le_bytes());
+        out.extend_from_slice(&ts_usec.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+#[test]
+fn clean_keeps_classic_timestamp_fields_as_read() -> TestResult {
+    let scratch = Scratch::new("clean_keeps_classic_timestamp_fields_as_read");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    let data = udp_frame(&block_of(&[GOOD_RECORD.as_slice()])?)?;
+    // ts_usec 1_000_000 is not a normal microsecond value, and ts_sec u32::MAX with ts_usec
+    // 1_500_000 would fail a split back into seconds and microseconds. Both must pass through.
+    let bytes = classic_micro_file(&[
+        (1_796_058_000, 1_000_000, data.clone()),
+        (u32::MAX, 1_500_000, data),
+    ])?;
+    fs::write(&input, &bytes)?;
+    let out = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert!(summary.complete);
+    assert_eq!(summary.frames_clean_cat021, 2);
+    assert_eq!(fs::read(out.join("clean.pcap"))?, bytes);
+    Ok(())
+}
+
+#[test]
+fn clean_of_a_fault_free_classic_file_is_byte_identical() -> TestResult {
+    let scratch = Scratch::new("clean_of_a_fault_free_classic_file_is_byte_identical");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    let data = udp_frame(&block_of(&[GOOD_RECORD.as_slice()])?)?;
+    let bytes = classic_micro_file(&[
+        (1_796_058_000, 123_456, data.clone()),
+        (1_796_058_000, 123_457, data.clone()),
+        (1_796_058_001, 0, data),
+    ])?;
+    fs::write(&input, &bytes)?;
+    let out = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert_eq!(summary.frames_in, 3);
+    assert_eq!(summary.frames_quarantined, 0);
+    assert_eq!(fs::read(out.join("clean.pcap"))?, bytes);
     Ok(())
 }
 

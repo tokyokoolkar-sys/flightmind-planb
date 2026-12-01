@@ -63,10 +63,14 @@ fn udp_frame(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 fn frame_at(data: Vec<u8>, ts_ns: u64) -> Result<Frame, Box<dyn Error>> {
+    let (ts_sec, ts_frac) =
+        flightmind_core::frame::split_ns(ts_ns).ok_or("timestamp does not fit")?;
     Ok(Frame {
         index: 0,
         file_offset: 0,
         ts_ns,
+        ts_sec,
+        ts_frac,
         linktype: 1,
         origlen: u32::try_from(data.len())?,
         data,
@@ -280,7 +284,14 @@ fn pcap_ts_ns_of_the_classic_pcap_bound_validates() -> TestResult {
     data.get_mut(38..40)
         .ok_or("frame shorter than the UDP length field")?
         .copy_from_slice(&200_u16.to_be_bytes());
-    let frame = frame_at(data, 4_294_971_589_967_295_000)?;
+    // The bound is ts_sec and ts_frac both u32::MAX. Its seconds do not fit in u32 once split
+    // into nanoseconds, so the classic fields are set directly.
+    let frame = Frame {
+        ts_ns: 4_294_971_589_967_295_000,
+        ts_sec: u32::MAX,
+        ts_frac: u32::MAX,
+        ..frame_at(data, 0)?
+    };
     let envelope = frame_fault_envelope(&frame)?;
     let json = validated_json(&envelope)?;
     assert_eq!(

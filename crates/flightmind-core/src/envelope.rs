@@ -403,6 +403,8 @@ where
 }
 
 /// A Group or Extended item: its items, then `_ext` for Extended, then `_spare` when a spare is set.
+/// `_spare` lists the spares in field order. Each entry is written as a `raw` value with no bit
+/// width: an integer below 2^53, otherwise 16 lowercase hex digits.
 fn fields_object(
     items: &[(String, Value)],
     spares: &[u64],
@@ -421,10 +423,7 @@ fn fields_object(
         map.insert("_ext".to_string(), Json::from(groups));
     }
     if spares.iter().any(|spare| *spare != 0) {
-        let entries = spares
-            .iter()
-            .map(|spare| json!({ "raw": raw_by_value(*spare) }))
-            .collect();
+        let entries = spares.iter().map(|spare| raw_by_value(*spare)).collect();
         map.insert("_spare".to_string(), Json::Array(entries));
     }
     map
@@ -685,4 +684,24 @@ pub(crate) fn code_name(code: FaultCode) -> String {
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spare_is_an_array_of_integers_and_hex_strings_above_2_53() {
+        let record = Record {
+            items: Vec::new(),
+            faults: Vec::new(),
+        };
+        let scope = Scope {
+            record: &record,
+            faults: &[],
+            re: None,
+        };
+        let map = fields_object(&[], &[5, 1 << 60], None, None, "", &scope);
+        assert_eq!(map.get("_spare"), Some(&json!([5, "1000000000000000"])));
+    }
 }

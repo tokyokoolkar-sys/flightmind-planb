@@ -171,10 +171,14 @@ fn udp_frame(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 }
 
 fn frame_at(data: Vec<u8>, ts_ns: u64) -> Result<Frame, Box<dyn Error>> {
+    let (ts_sec, ts_frac) =
+        flightmind_core::frame::split_ns(ts_ns).ok_or("timestamp does not fit")?;
     Ok(Frame {
         index: 0,
         file_offset: 0,
         ts_ns,
+        ts_sec,
+        ts_frac,
         linktype: 1,
         origlen: u32::try_from(data.len())?,
         data,

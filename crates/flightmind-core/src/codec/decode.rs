@@ -2,7 +2,7 @@
 //!
 //! A record is an FSPEC followed by the items it marks as present, in FRN order. Every read is
 //! bounded by the bytes of the record body, so a bad length cannot read past it.
-use crate::bits::{BitReader, FX_BIT};
+use crate::bits::{presence_bit, BitReader, FX_BIT};
 use crate::codec::value::{DecodeCtx, Record, RecordFault, Value};
 use crate::fault::{Action, Fault, FaultCode};
 use crate::spec::ir::{
@@ -250,7 +250,7 @@ fn read_fx_octets(
         })?;
         let base = octets.saturating_mul(7);
         for bit in 0..7usize {
-            if octet & (0b1000_0000u8 >> bit) != 0 {
+            if presence_bit(bit).is_some_and(|mask| octet & mask != 0) {
                 present.push(base.saturating_add(bit));
             }
         }
@@ -288,7 +288,7 @@ fn read_fixed_octets(
         })?;
         let base = octet_index.saturating_mul(8);
         for bit in 0..8usize {
-            if octet & (0b1000_0000u8 >> bit) != 0 {
+            if presence_bit(bit).is_some_and(|mask| octet & mask != 0) {
                 present.push(base.saturating_add(bit));
             }
         }
