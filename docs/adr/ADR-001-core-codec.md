@@ -371,7 +371,11 @@ Changes from the brief's example, each with its reason:
         "faults": { "type": "array", "items": { "$ref": "#/$defs/fault" } }
       }
     },
-    "raw_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" }
+    "raw_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" },
+    "suppressed": {
+      "type": "object", "additionalProperties": false, "required": ["recovered", "quarantined"],
+      "properties": { "recovered": { "type": "integer", "minimum": 0 }, "quarantined": { "type": "integer", "minimum": 0 } }
+    }
   },
   "$defs": {
     "span": { "type": ["object", "null"], "additionalProperties": false, "required": ["start", "length"],
@@ -429,12 +433,12 @@ Changes from the brief's example, each with its reason:
 - Dependent content resolves its path against the same record. If the path is missing, the default content applies.
 
 **Output files:**
-- `faults.jsonl` has one envelope per `RECOVERED` or `QUARANTINED` record, block or frame.
+- `faults.jsonl` has one envelope per `RECOVERED` or `QUARANTINED` record, block or frame, up to 64 of each status per frame. A frame over the cap gets one cap line (`WARN_FAULT_LINES_SUPPRESSED`) after its last envelope (addendum 8).
 - Warnings on `OK` records are counted in `summary.json` only, so a file full of warnings does not produce gigabytes of output.
 - `--envelopes <file>` writes every envelope. It is opt-in: at about 1.5 KB per record (estimate), 10M records would be about 15 GB.
 - Info faults (`INFO_SKIPPED_CATEGORY`, `INFO_SKIPPED_LINKTYPE`) and `WARN_TRAILING_PADDING` produce no envelope; they are counted in `summary.json`.
 - Envelopes are written to their files as they are made. No list of envelopes is kept for a frame, so memory does not grow with the records in a frame. A block's decoded records are held until the block ends, because a later failure turns earlier records RECOVERED (addendum 7).
-- **Disk growth on hostile input (accepted, addendum 7).** faults.jsonl is written on every run. Its size is not bounded by the input size. A block of 2-byte records with a lone tail byte gives about 480 times the input size in faults.jsonl (measured: 655,524 bytes of input gave 314,185,070 bytes of faults.jsonl, about 960 bytes per line). A 2 GB hostile file could therefore write about 1 TB of faults.jsonl, and about the same again with --envelopes. Memory stays bounded; a full disk stops the run with an I/O error and leaves .partial files (restart, not resume). Accepted for Work Order 1 by Kool, because real recordings have few records per tail-failed block.
+- **Byte budgets (addendum 8).** `faults.jsonl` and `envelopes.ndjson` each stop at a byte budget, 1 GB by default (`--max-fault-bytes`, `--max-envelope-bytes`). A line is written only when it fits whole. A run that completes with a budget reached exits 4, and `run.json` (`faults_output`, `envelopes_output`) says which budget and at which frame. A full disk is an I/O error (exit 1) that names the output path; `.partial` files are kept until the next run.
 
 ### Flat columnar mapping (Parquet / Arrow)
 

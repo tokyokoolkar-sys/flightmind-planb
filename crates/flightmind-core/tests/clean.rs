@@ -620,3 +620,97 @@ fn clean_cli_truncated_tail_exits_3() -> TestResult {
     assert_eq!(run.status.code(), Some(3));
     Ok(())
 }
+
+/// A recording of one frame whose block has `pairs` two-byte records, each RECOVERED because the
+/// block fails at its tail, then a lone 0x40 tail record that is QUARANTINED.
+fn tail_block_recording(path: &Path, pairs: usize) -> TestResult {
+    let pair: &[u8] = &[0x40, 0x00];
+    let tail: &[u8] = &[0x40];
+    let mut records: Vec<&[u8]> = vec![pair; pairs];
+    records.push(tail);
+    let frame = frame_of(0, udp_frame(&block_of(&records)?)?, TS)?;
+    let mut out = PcapOut::create(path, &header())?;
+    out.write_frame(&frame)?;
+    out.finish()?;
+    Ok(())
+}
+
+#[test]
+fn frame_with_64_recovered_envelopes_writes_no_cap_line() -> TestResult {
+    let scratch = Scratch::new("frame_with_64_recovered_envelopes_writes_no_cap_line");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    tail_block_recording(&input, 64)?;
+    let out = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert_eq!(summary.records_by_status.recovered, 64);
+    assert_eq!(summary.records_by_status.quarantined, 1);
+    let faults = fs::read_to_string(out.join("faults.jsonl"))?;
+    assert_eq!(faults.lines().count(), 65);
+    assert!(!faults.contains("suppressed"));
+    assert_eq!(summary.faults_output.suppressed_by_frame_cap, 0);
+    assert_eq!(summary.faults_output.cap_lines_written, 0);
+    Ok(())
+}
+
+#[test]
+fn frame_with_65_recovered_envelopes_writes_a_cap_line_after_the_tail() -> TestResult {
+    let scratch =
+        Scratch::new("frame_with_65_recovered_envelopes_writes_a_cap_line_after_the_tail");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    tail_block_recording(&input, 65)?;
+    let out = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert_eq!(summary.records_by_status.recovered, 65);
+    let faults = fs::read_to_string(out.join("faults.jsonl"))?;
+    let lines: Vec<&str> = faults.lines().collect();
+    assert_eq!(lines.len(), 66);
+    let tail: Json = serde_json::from_str(lines.get(64).ok_or("no tail line")?)?;
+    assert_eq!(
+        tail.pointer("/health/status"),
+        Some(&Json::from("QUARANTINED"))
+    );
+    let cap: Json = serde_json::from_str(lines.get(65).ok_or("no cap line")?)?;
+    assert_eq!(
+        cap.get("suppressed"),
+        Some(&serde_json::json!({"recovered": 1, "quarantined": 0}))
+    );
+    assert_eq!(
+        cap.pointer("/health/faults/0/code"),
+        Some(&Json::from("WARN_FAULT_LINES_SUPPRESSED"))
+    );
+    assert_eq!(summary.faults_output.suppressed_by_frame_cap, 1);
+    assert_eq!(summary.faults_output.cap_lines_written, 1);
+    assert_eq!(summary.faults_output.lines_written, 66);
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn clean_cli_budget_reached_exits_4() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_cli_budget_reached_exits_4")?;
+    let out = scratch.0.join("out");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_flightmind"))
+        .arg("clean")
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .arg("--max-fault-bytes")
+        .arg("1")
+        .output()?;
+
+    assert_eq!(run.status.code(), Some(4));
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("faults.jsonl reached its byte budget of 1 bytes"),
+        "stderr was: {stderr}"
+    );
+    assert!(out.join("run.json").exists());
+    Ok(())
+}

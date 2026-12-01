@@ -6,7 +6,7 @@ use std::fs;
 
 use etherparse::PacketBuilder;
 use flightmind_core::block::{decode_block, split_datagram, BlockOutcome, SplitItem};
-use flightmind_core::envelope::{BlockCtx, Envelope, FrameCtx, HealthStatus, Span};
+use flightmind_core::envelope::{BlockCtx, Envelope, FrameCtx, HealthStatus, Span, Suppressed};
 use flightmind_core::frame::{udp_of, Frame, FrameOutcome};
 use flightmind_core::spec::ir::{Field, ItemDef, Variation};
 use flightmind_core::spec::SpecRegistry;
@@ -314,6 +314,43 @@ fn pcap_ts_ns_1796058000123456789_survives_a_parse_and_serialise_round_trip() ->
     );
     let again: Json = serde_json::from_str(&serde_json::to_string(&parsed)?)?;
     assert_eq!(again, parsed);
+    Ok(())
+}
+
+#[test]
+fn cap_line_validates_against_the_schema_with_suppressed() -> TestResult {
+    let frame = frame_at(udp_frame(&block_of(&[&GOOD_RECORD])?)?, TS_STEP7)?;
+    let record = envelopes_of(&frame)?;
+    let plain = validated_json(only(&record)?)?;
+    assert_eq!(plain.get("suppressed"), None);
+
+    let envelope = Envelope::lines_suppressed(
+        &FrameCtx {
+            source_file: "input.pcap",
+            frame: &frame,
+        },
+        Suppressed {
+            recovered: 32_680,
+            quarantined: 0,
+        },
+    );
+    let json = validated_json(&envelope)?;
+    assert_eq!(
+        json.pointer("/suppressed/recovered"),
+        Some(&Json::from(32_680))
+    );
+    assert_eq!(
+        json.pointer("/suppressed/quarantined"),
+        Some(&Json::from(0))
+    );
+    assert_eq!(
+        json.pointer("/health/faults/0/code"),
+        Some(&Json::from("WARN_FAULT_LINES_SUPPRESSED"))
+    );
+    assert_eq!(
+        json.pointer("/health/status"),
+        Some(&Json::from("QUARANTINED"))
+    );
     Ok(())
 }
 

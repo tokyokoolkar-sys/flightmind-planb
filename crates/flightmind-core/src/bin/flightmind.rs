@@ -2,11 +2,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use flightmind_core::clean::{load_registry, run_clean, run_decode, CleanOptions, PipelineError};
+use flightmind_core::clean::{
+    load_registry, run_clean, run_decode, CleanOptions, PipelineError, RunSummary,
+};
 
 /// Exit code for a run that stopped on a file-level fault. The outputs exist, but `run.json`
 /// has `complete` set to false.
 const EXIT_INCOMPLETE: u8 = 3;
+
+/// Exit code for a run that completed while a byte budget refused some lines (ADR-001 addendum 8).
+const EXIT_BUDGET: u8 = 4;
 
 /// FlightMind command-line interface.
 #[derive(Parser)]
@@ -38,6 +43,12 @@ enum Command {
         /// Replace outputs that already exist.
         #[arg(long)]
         force: bool,
+        /// Largest size of faults.jsonl in bytes. Default 1073741824 (1 GB).
+        #[arg(long, value_name = "BYTES")]
+        max_fault_bytes: Option<u64>,
+        /// Largest size of envelopes.ndjson in bytes. Default 1073741824 (1 GB).
+        #[arg(long, value_name = "BYTES")]
+        max_envelope_bytes: Option<u64>,
     },
     /// Write every envelope of a recording to an NDJSON file, one JSON object per line.
     Decode {
@@ -75,7 +86,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Runs the command and returns its exit code: 0 completed, 3 stopped on a file-level fault.
+/// Runs the command and returns its exit code: 0 completed, 3 stopped on a file-level fault,
+/// 4 completed with a byte budget reached.
 fn execute(cli: Cli) -> Result<u8, PipelineError> {
     match cli.command {
         Command::Clean {
@@ -84,16 +96,20 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             overlay_dir,
             envelopes,
             force,
+            max_fault_bytes,
+            max_envelope_bytes,
         } => {
             let opts = CleanOptions {
                 force,
                 overlay_dir,
                 envelopes,
+                max_fault_bytes,
+                max_envelope_bytes,
             };
             let summary = run_clean(&input, &out, &opts)?;
             println!("{}", to_json(&summary)?);
             if summary.complete {
-                Ok(0)
+                Ok(budget_exit(&summary))
             } else {
                 eprintln!(
                     "flightmind: run stopped at a file-level fault; see stop_fault in run.json"
@@ -104,7 +120,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
         Command::Decode { input, ndjson } => {
             let summary = run_decode(&input, &ndjson)?;
             if summary.complete {
-                Ok(0)
+                Ok(budget_exit(&summary))
             } else {
                 eprintln!(
                     "flightmind: run stopped at a file-level fault; the NDJSON file is incomplete"
@@ -125,6 +141,29 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             Ok(0)
         }
     }
+}
+
+/// The exit code of a complete run: 4 when a byte budget refused a line, else 0. Each budget that
+/// refused a line is named on stderr.
+fn budget_exit(summary: &RunSummary) -> u8 {
+    let mut code = 0;
+    if let Some(frame) = summary.faults_output.budget_reached_at_frame {
+        eprintln!(
+            "flightmind: faults.jsonl reached its byte budget of {} bytes at frame {frame}; some envelopes were not written",
+            summary.faults_output.max_bytes
+        );
+        code = EXIT_BUDGET;
+    }
+    if let Some(output) = &summary.envelopes_output {
+        if let Some(frame) = output.budget_reached_at_frame {
+            eprintln!(
+                "flightmind: envelopes.ndjson reached its byte budget of {} bytes at frame {frame}; some envelopes were not written",
+                output.max_bytes
+            );
+            code = EXIT_BUDGET;
+        }
+    }
+    code
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PipelineError> {

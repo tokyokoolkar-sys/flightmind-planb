@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::block::{decode_block, split_datagram, BlockOutcome, RecordStatus, SplitItem};
-use crate::envelope::{BlockCtx, Envelope, FrameCtx};
+use crate::envelope::{BlockCtx, Envelope, FrameCtx, HealthStatus, Suppressed};
 use crate::fault::{Fault, FaultCode, Severity};
 use crate::frame::{udp_of, FileHeader, Frame, FrameOutcome, FrameReader, UdpDatagram};
 use crate::sink::envelopes::{partial_path_of, push_line, EnvelopeWriter};
@@ -35,6 +35,13 @@ const RUN_NAME: &str = "run.json";
 /// Read buffer used when hashing files.
 const HASH_BUF_BYTES: usize = 1 << 20;
 
+/// Most RECOVERED envelopes, and most QUARANTINED envelopes, that one frame writes to faults.jsonl
+/// (ADR-001 addendum 8). Envelopes past the cap are counted, not written.
+pub const FRAME_LINE_CAP: u64 = 64;
+
+/// Byte budget of faults.jsonl and of envelopes.ndjson when no budget is given: 1 GiB.
+pub const DEFAULT_MAX_BYTES: u64 = 1_073_741_824;
+
 /// Options for [`run_clean`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanOptions {
@@ -44,6 +51,10 @@ pub struct CleanOptions {
     pub overlay_dir: Option<PathBuf>,
     /// Also write every envelope to this NDJSON file.
     pub envelopes: Option<PathBuf>,
+    /// Largest size in bytes of faults.jsonl. None means [`DEFAULT_MAX_BYTES`].
+    pub max_fault_bytes: Option<u64>,
+    /// Largest size in bytes of envelopes.ndjson. None means [`DEFAULT_MAX_BYTES`].
+    pub max_envelope_bytes: Option<u64>,
 }
 
 /// The counters of one run, written as `summary.json` and as the top part of `run.json`.
@@ -68,6 +79,49 @@ pub struct RunSummary {
     pub unframed_tail: Option<Tail>,
     /// The file-level fault that stopped the run, if any.
     pub stop_fault: Option<Fault>,
+    /// Frame cap and byte budget counts of faults.jsonl (ADR-001 addendum 8).
+    pub faults_output: FaultsOutput,
+    /// Byte budget counts of envelopes.ndjson. None when no envelopes file was written.
+    pub envelopes_output: Option<EnvelopesOutput>,
+}
+
+/// What happened to the envelopes sent to faults.jsonl. Every envelope offered is counted once,
+/// in `envelopes_written`, `suppressed_by_frame_cap` or `suppressed_by_budget`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultsOutput {
+    pub max_bytes: u64,
+    pub frame_line_cap: u64,
+    /// RECOVERED and QUARANTINED envelopes of the run.
+    pub envelopes: u64,
+    pub envelopes_written: u64,
+    /// Envelopes of a frame past the per-frame cap. They are not written.
+    pub suppressed_by_frame_cap: u64,
+    /// Envelopes that did not fit the byte budget.
+    pub suppressed_by_budget: u64,
+    pub cap_lines_written: u64,
+    /// Cap lines that did not fit the byte budget.
+    pub cap_lines_suppressed: u64,
+    /// Envelope lines plus cap lines written.
+    pub lines_written: u64,
+    pub bytes_written: u64,
+    /// True when the byte budget refused at least one line.
+    pub budget_reached: bool,
+    /// The frame of the first refused line, or None.
+    pub budget_reached_at_frame: Option<u64>,
+}
+
+/// What happened to the envelopes sent to envelopes.ndjson.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvelopesOutput {
+    pub max_bytes: u64,
+    pub envelopes: u64,
+    pub envelopes_written: u64,
+    pub suppressed_by_budget: u64,
+    pub bytes_written: u64,
+    /// True when the byte budget refused at least one envelope.
+    pub budget_reached: bool,
+    /// The frame of the first refused envelope, or None.
+    pub budget_reached_at_frame: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,10 +212,19 @@ pub fn run_clean(
     }
 
     let (header, opened) = open(input)?;
-    let sinks = Sinks::for_clean(&outputs, &header)?;
-    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks);
+    let max_fault_bytes = opts.max_fault_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+    let max_envelope_bytes = opts.max_envelope_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+    let sinks = Sinks::for_clean(&outputs, &header, max_fault_bytes, max_envelope_bytes)?;
+    let counts = Counts::new(
+        max_fault_bytes,
+        outputs.envelopes.is_some().then_some(max_envelope_bytes),
+    );
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts);
     let stop = pipeline.read(opened)?;
-    let Pipeline { counts, sinks, .. } = pipeline;
+    let Pipeline {
+        mut counts, sinks, ..
+    } = pipeline;
+    sinks.fill(&mut counts);
     // The summary is checked before any output is renamed, so a failed check leaves no run.json.
     let summary = summarize(counts, stop, input_bytes, &registry, started)?;
     let written = sinks.finish(opts.force)?;
@@ -195,10 +258,14 @@ pub fn run_decode(input: &Path, ndjson: &Path) -> Result<RunSummary, PipelineErr
     remove_partials(&finals)?;
 
     let (header, opened) = open(input)?;
-    let sinks = Sinks::for_decode(ndjson)?;
-    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks);
+    let sinks = Sinks::for_decode(ndjson, DEFAULT_MAX_BYTES)?;
+    let counts = Counts::new(DEFAULT_MAX_BYTES, Some(DEFAULT_MAX_BYTES));
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts);
     let stop = pipeline.read(opened)?;
-    let Pipeline { counts, sinks, .. } = pipeline;
+    let Pipeline {
+        mut counts, sinks, ..
+    } = pipeline;
+    sinks.fill(&mut counts);
     let summary = summarize(counts, stop, input_bytes, &registry, started)?;
     sinks.finish(false)?;
     Ok(summary)
@@ -248,6 +315,30 @@ struct Counts {
     quarantined: u64,
     records: RecordsByStatus,
     faults: BTreeMap<String, u64>,
+    faults_out: FaultsOutput,
+    /// True when envelopes.ndjson is written, so `envelopes_out` is reported.
+    envelopes_file: bool,
+    envelopes_out: EnvelopesOutput,
+}
+
+impl Counts {
+    /// Counters for a run whose faults.jsonl has `max_fault_bytes` and whose envelopes.ndjson, when
+    /// there is one, has `max_envelope_bytes`.
+    fn new(max_fault_bytes: u64, max_envelope_bytes: Option<u64>) -> Counts {
+        Counts {
+            faults_out: FaultsOutput {
+                max_bytes: max_fault_bytes,
+                frame_line_cap: FRAME_LINE_CAP,
+                ..FaultsOutput::default()
+            },
+            envelopes_file: max_envelope_bytes.is_some(),
+            envelopes_out: EnvelopesOutput {
+                max_bytes: max_envelope_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+                ..EnvelopesOutput::default()
+            },
+            ..Counts::default()
+        }
+    }
 }
 
 /// One output, with the name it is listed under in `run.json`.
@@ -281,13 +372,16 @@ struct Sinks {
 }
 
 impl Sinks {
-    fn for_clean(outputs: &Outputs, header: &FileHeader) -> Result<Sinks, PipelineError> {
+    fn for_clean(
+        outputs: &Outputs,
+        header: &FileHeader,
+        max_fault_bytes: u64,
+        max_envelope_bytes: u64,
+    ) -> Result<Sinks, PipelineError> {
         let envelopes = match &outputs.envelopes {
-            Some(path) => Some(Sink::open(
-                file_name_of(path),
-                path,
-                EnvelopeWriter::create,
-            )?),
+            Some(path) => Some(Sink::open(file_name_of(path), path, |path| {
+                EnvelopeWriter::create(path, max_envelope_bytes)
+            })?),
             None => None,
         };
         Ok(Sinks {
@@ -304,23 +398,37 @@ impl Sinks {
             faults: Some(Sink::open(
                 FAULTS_NAME.to_string(),
                 &outputs.faults,
-                EnvelopeWriter::create,
+                |path| EnvelopeWriter::create(path, max_fault_bytes),
             )?),
             envelopes,
         })
     }
 
-    fn for_decode(ndjson: &Path) -> Result<Sinks, PipelineError> {
+    fn for_decode(ndjson: &Path, max_envelope_bytes: u64) -> Result<Sinks, PipelineError> {
         Ok(Sinks {
             clean: None,
             quarantine: None,
             faults: None,
-            envelopes: Some(Sink::open(
-                file_name_of(ndjson),
-                ndjson,
-                EnvelopeWriter::create,
-            )?),
+            envelopes: Some(Sink::open(file_name_of(ndjson), ndjson, |path| {
+                EnvelopeWriter::create(path, max_envelope_bytes)
+            })?),
         })
+    }
+
+    /// Copies the byte count and the budget refusals of each envelope writer into `counts`.
+    fn fill(&self, counts: &mut Counts) {
+        if let Some(sink) = &self.faults {
+            let refused = sink.out.refused_at_frame();
+            counts.faults_out.bytes_written = sink.out.bytes_written();
+            counts.faults_out.budget_reached = refused.is_some();
+            counts.faults_out.budget_reached_at_frame = refused;
+        }
+        if let Some(sink) = &self.envelopes {
+            let refused = sink.out.refused_at_frame();
+            counts.envelopes_out.bytes_written = sink.out.bytes_written();
+            counts.envelopes_out.budget_reached = refused.is_some();
+            counts.envelopes_out.budget_reached_at_frame = refused;
+        }
     }
 
     /// Renames every output to its final name, in the order envelopes, faults, quarantine, clean.
@@ -331,7 +439,16 @@ impl Sinks {
             done.push(commit(sink, force, EnvelopeWriter::finish)?);
         }
         if let Some(sink) = self.faults {
-            done.push(commit(sink, force, EnvelopeWriter::finish)?);
+            let expected = sink.out.bytes_written();
+            let (name, path) = commit(sink, force, EnvelopeWriter::finish)?;
+            let actual = fs::metadata(&path).map_err(|err| io_at(&path, err))?.len();
+            if actual != expected {
+                return Err(PipelineError::Internal(format!(
+                    "{} is {actual} bytes but {expected} bytes were written",
+                    path.display()
+                )));
+            }
+            done.push((name, path));
         }
         if let Some(sink) = self.quarantine {
             done.push(commit(sink, force, PcapOut::finish)?);
@@ -365,6 +482,14 @@ struct FrameState {
     cat021: bool,
 }
 
+/// The envelopes of the frame being read that were offered to faults.jsonl, by status. Counts
+/// envelopes past the cap as well, so the cap line can report how many were left out.
+#[derive(Default)]
+struct FrameLines {
+    recovered: u64,
+    quarantined: u64,
+}
+
 /// Reads frames in order and sends each one to its output.
 struct Pipeline<'a> {
     registry: &'a SpecRegistry,
@@ -372,6 +497,7 @@ struct Pipeline<'a> {
     linktype: i32,
     sinks: Sinks,
     counts: Counts,
+    lines: FrameLines,
     /// Scratch buffer for one serialised envelope. Cleared before each envelope, so it holds at most one line.
     line: Vec<u8>,
 }
@@ -383,14 +509,21 @@ enum Opened {
 }
 
 impl<'a> Pipeline<'a> {
-    fn new(registry: &'a SpecRegistry, input: &Path, linktype: i32, sinks: Sinks) -> Self {
+    fn new(
+        registry: &'a SpecRegistry,
+        input: &Path,
+        linktype: i32,
+        sinks: Sinks,
+        counts: Counts,
+    ) -> Self {
         let name = input.file_name().unwrap_or(input.as_os_str());
         Pipeline {
             registry,
             source: Arc::from(name.to_string_lossy().as_ref()),
             linktype,
             sinks,
-            counts: Counts::default(),
+            counts,
+            lines: FrameLines::default(),
             line: Vec::new(),
         }
     }
@@ -442,7 +575,36 @@ impl<'a> Pipeline<'a> {
                 false
             }
         };
+        self.end_frame(text, frame)?;
         self.route(frame, state, is_udp)
+    }
+
+    /// Writes the cap line of the frame when any of its envelopes were past the cap, then starts
+    /// the next frame's counts. The cap line goes after the frame's last envelope.
+    fn end_frame(&mut self, source: &str, frame: &Frame) -> Result<(), PipelineError> {
+        let lines = std::mem::take(&mut self.lines);
+        let suppressed = Suppressed {
+            recovered: lines.recovered.saturating_sub(FRAME_LINE_CAP),
+            quarantined: lines.quarantined.saturating_sub(FRAME_LINE_CAP),
+        };
+        if suppressed.recovered == 0 && suppressed.quarantined == 0 {
+            return Ok(());
+        }
+        let ctx = FrameCtx {
+            source_file: source,
+            frame,
+        };
+        let cap_line = Envelope::lines_suppressed(&ctx, suppressed);
+        self.line.clear();
+        push_line(&mut self.line, &cap_line).map_err(serialise)?;
+        let out = &mut self.counts.faults_out;
+        if write_line(&mut self.sinks.faults, &self.line, frame.index)? {
+            bump(&mut out.cap_lines_written);
+            bump(&mut out.lines_written);
+        } else {
+            bump(&mut out.cap_lines_suppressed);
+        }
+        Ok(())
     }
 
     fn blocks(
@@ -538,18 +700,45 @@ impl<'a> Pipeline<'a> {
         *entry = entry.saturating_add(1);
     }
 
-    /// Writes one envelope as an NDJSON line to the envelopes file, and to faults.jsonl when its
-    /// status is RECOVERED or QUARANTINED.
+    /// Writes one envelope as an NDJSON line to the envelopes file. It also goes to faults.jsonl when
+    /// its status is RECOVERED or QUARANTINED and its frame is within the cap. Each file's byte
+    /// budget may refuse the line, and the refusal is counted.
     fn emit(&mut self, envelope: &Envelope) -> Result<(), PipelineError> {
+        let frame = envelope.provenance.frame_index;
+        let to_envelopes = self.sinks.envelopes.is_some();
         let to_faults = self.sinks.faults.is_some() && is_faults_envelope(envelope);
-        if self.sinks.envelopes.is_none() && !to_faults {
+        if !to_envelopes && !to_faults {
             return Ok(());
         }
         self.line.clear();
         push_line(&mut self.line, envelope).map_err(serialise)?;
-        write_lines(&mut self.sinks.envelopes, &self.line)?;
+        if to_envelopes {
+            let out = &mut self.counts.envelopes_out;
+            bump(&mut out.envelopes);
+            if write_line(&mut self.sinks.envelopes, &self.line, frame)? {
+                bump(&mut out.envelopes_written);
+            } else {
+                bump(&mut out.suppressed_by_budget);
+            }
+        }
         if to_faults {
-            write_lines(&mut self.sinks.faults, &self.line)?;
+            // Only RECOVERED and QUARANTINED envelopes reach this point (`is_faults_envelope`).
+            let lines = match envelope.health.status {
+                HealthStatus::Recovered => &mut self.lines.recovered,
+                HealthStatus::Ok | HealthStatus::Quarantined => &mut self.lines.quarantined,
+            };
+            bump(lines);
+            let seen = *lines;
+            let out = &mut self.counts.faults_out;
+            bump(&mut out.envelopes);
+            if seen > FRAME_LINE_CAP {
+                bump(&mut out.suppressed_by_frame_cap);
+            } else if write_line(&mut self.sinks.faults, &self.line, frame)? {
+                bump(&mut out.envelopes_written);
+                bump(&mut out.lines_written);
+            } else {
+                bump(&mut out.suppressed_by_budget);
+            }
         }
         Ok(())
     }
@@ -603,6 +792,7 @@ fn summarize(
             counts.frames_in, counts.clean_cat021, counts.passthrough, counts.quarantined
         )));
     }
+    check_output_counts(&counts)?;
     let unframed_tail = match stop.as_ref().and_then(|fault| fault.file_offset) {
         Some(offset) => {
             let length = input_bytes.checked_sub(offset).ok_or_else(|| {
@@ -630,7 +820,47 @@ fn summarize(
         complete: stop.is_none(),
         unframed_tail,
         stop_fault: stop,
+        faults_output: counts.faults_out,
+        envelopes_output: counts.envelopes_file.then_some(counts.envelopes_out),
     })
+}
+
+/// Checks the frame cap and byte budget counts of both outputs against each other.
+fn check_output_counts(counts: &Counts) -> Result<(), PipelineError> {
+    let f = &counts.faults_out;
+    check_partition(
+        "faults.jsonl envelopes",
+        f.envelopes,
+        &[
+            f.envelopes_written,
+            f.suppressed_by_frame_cap,
+            f.suppressed_by_budget,
+        ],
+    )?;
+    check_partition(
+        "faults.jsonl lines",
+        f.lines_written,
+        &[f.envelopes_written, f.cap_lines_written],
+    )?;
+    let refused = f
+        .suppressed_by_budget
+        .saturating_add(f.cap_lines_suppressed)
+        > 0;
+    if f.budget_reached != refused {
+        return Err(PipelineError::Internal(format!(
+            "faults.jsonl budget_reached is {} but {refused} lines were refused",
+            f.budget_reached
+        )));
+    }
+    if counts.envelopes_file {
+        let e = &counts.envelopes_out;
+        check_partition(
+            "envelopes.ndjson envelopes",
+            e.envelopes,
+            &[e.envelopes_written, e.suppressed_by_budget],
+        )?;
+    }
+    Ok(())
 }
 
 /// The `run.json` document: the summary fields, the input hash, and each output's hash.
@@ -853,14 +1083,34 @@ fn write_frame(sink: &mut Option<Sink<PcapOut>>, frame: &Frame) -> Result<(), Pi
     Ok(())
 }
 
-fn write_lines(sink: &mut Option<Sink<EnvelopeWriter>>, bytes: &[u8]) -> Result<(), PipelineError> {
-    if let Some(sink) = sink {
-        if !bytes.is_empty() {
-            let result = sink.out.write_bytes(bytes);
-            result.map_err(|err| io_at(&sink.path, err))?;
-        }
+/// Writes one serialised line to an envelope writer. Returns `Ok(false)` when the byte budget
+/// refused the line, or when there is no writer.
+fn write_line(
+    sink: &mut Option<Sink<EnvelopeWriter>>,
+    bytes: &[u8],
+    frame: u64,
+) -> Result<bool, PipelineError> {
+    match sink {
+        Some(sink) => sink
+            .out
+            .write_line(bytes, frame)
+            .map_err(|err| io_at(&sink.path, err)),
+        None => Ok(false),
     }
-    Ok(())
+}
+
+/// Checks that `total` is the sum of `parts`. The counts of a run must add up before run.json is written.
+fn check_partition(what: &str, total: u64, parts: &[u64]) -> Result<(), PipelineError> {
+    let sum = parts
+        .iter()
+        .try_fold(0_u64, |acc, part| acc.checked_add(*part));
+    if sum == Some(total) {
+        Ok(())
+    } else {
+        Err(PipelineError::Internal(format!(
+            "{what}: {total} does not equal the sum of its parts {parts:?}"
+        )))
+    }
 }
 
 /// The part of a UDP payload named by a block fault: `len` bytes from `offset`.

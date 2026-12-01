@@ -48,6 +48,7 @@ pub enum FaultCode {
     InfoSkippedLinktype,
     WarnBlockTailFailed,
     WarnExplicitEmpty,
+    WarnFaultLinesSuppressed,
     WarnNoncanonicalFx,
     WarnRepZero,
     WarnSpareNonzero,
@@ -87,6 +88,7 @@ impl FaultCode {
             | FaultCode::ErrUnframedTail => Severity::Error,
             FaultCode::WarnBlockTailFailed
             | FaultCode::WarnExplicitEmpty
+            | FaultCode::WarnFaultLinesSuppressed
             | FaultCode::WarnNoncanonicalFx
             | FaultCode::WarnRepZero
             | FaultCode::WarnSpareNonzero
@@ -262,6 +264,7 @@ mod tests {
             FaultCode::InfoSkippedLinktype,
             FaultCode::WarnBlockTailFailed,
             FaultCode::WarnExplicitEmpty,
+            FaultCode::WarnFaultLinesSuppressed,
             FaultCode::WarnNoncanonicalFx,
             FaultCode::WarnRepZero,
             FaultCode::WarnSpareNonzero,

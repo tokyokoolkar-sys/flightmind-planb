@@ -173,27 +173,52 @@ fn udp_bytes(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flightmind_core::clean::{run_clean, CleanOptions};
+    use flightmind_core::clean::{run_clean, CleanOptions, RunSummary};
+    use serde_json::json;
 
-    #[test]
-    fn two_frames_stream_small_lines() -> Result<(), Box<dyn Error>> {
-        let dir = env::temp_dir().join(format!(
-            "fm-gen-tail-failed-{}-two_frames_stream_small_lines",
-            std::process::id()
-        ));
+    /// Runs `check` in a fresh scratch directory under the temp dir, and removes it afterwards.
+    fn in_scratch(
+        name: &str,
+        check: fn(&std::path::Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let dir = env::temp_dir().join(format!("fm-gen-tail-failed-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        let result = check_two_frames(&dir);
+        let result = check(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
 
-    fn check_two_frames(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    /// Writes a two-frame recording into `dir` and returns its path.
+    fn two_frame_input(dir: &std::path::Path) -> Result<PathBuf, Box<dyn Error>> {
         let input = dir.join("two.pcap");
         generate(&Options {
             out: input.clone(),
             frames: 2,
         })?;
+        Ok(input)
+    }
+
+    #[test]
+    fn two_frames_stream_small_lines() -> Result<(), Box<dyn Error>> {
+        in_scratch("two_frames_stream_small_lines", check_two_frames)
+    }
+
+    #[test]
+    fn zero_budget_writes_no_fault_lines() -> Result<(), Box<dyn Error>> {
+        in_scratch("zero_budget_writes_no_fault_lines", check_zero_budget)
+    }
+
+    #[test]
+    fn small_budget_stops_at_the_first_line_that_does_not_fit() -> Result<(), Box<dyn Error>> {
+        in_scratch(
+            "small_budget_stops_at_the_first_line_that_does_not_fit",
+            check_small_budget,
+        )
+    }
+
+    fn check_two_frames(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+        let input = two_frame_input(dir)?;
         let envelopes = dir.join("envelopes.ndjson");
         let out_dir = dir.join("out");
         let opts = CleanOptions {
@@ -201,7 +226,6 @@ mod tests {
             ..CleanOptions::default()
         };
         let summary = run_clean(&input, &out_dir, &opts)?;
-
         assert_eq!(summary.frames_in, 2);
         assert_eq!(summary.frames_quarantined, 2);
         assert_eq!(summary.records_by_status.ok, 0);
@@ -215,10 +239,13 @@ mod tests {
             Some(65488)
         );
 
+        // Per frame: 64 RECOVERED, the QUARANTINED tail, and one cap line for the 32,680 other
+        // RECOVERED envelopes.
         let faults_path = out_dir.join("faults.jsonl");
         let faults = std::fs::read_to_string(&faults_path)?;
         let lines: Vec<&str> = faults.lines().collect();
-        assert_eq!(lines.len(), 65490);
+        assert_eq!(lines.len(), 132);
+        let mut cap_lines: u64 = 0;
         for line in &lines {
             assert!(line.len() <= 4096, "line longer than 4096 bytes");
             assert!(
@@ -226,6 +253,16 @@ mod tests {
                 "old field name in output"
             );
             let value: serde_json::Value = serde_json::from_str(line)?;
+            if let Some(suppressed) = value.get("suppressed") {
+                cap_lines = cap_lines.saturating_add(1);
+                assert_eq!(suppressed, &json!({"recovered": 32680, "quarantined": 0}));
+                assert_eq!(
+                    value.pointer("/health/faults/0/code"),
+                    Some(&json!("WARN_FAULT_LINES_SUPPRESSED"))
+                );
+                assert_eq!(value.get("raw_hex"), Some(&serde_json::Value::Null));
+                continue;
+            }
             let record_index = value
                 .get("provenance")
                 .and_then(|provenance| provenance.get("record_index_in_block"))
@@ -238,10 +275,96 @@ mod tests {
             let expected = if record_index < 32744 { "4000" } else { "40" };
             assert_eq!(raw_hex, expected, "raw_hex of record {record_index}");
         }
+        assert_eq!(cap_lines, 2);
 
-        let faults_len = std::fs::metadata(&faults_path)?.len();
-        let envelopes_len = std::fs::metadata(&envelopes)?.len();
-        assert_eq!(envelopes_len, faults_len);
+        // envelopes.ndjson holds every record envelope and no cap line.
+        let text = std::fs::read_to_string(&envelopes)?;
+        assert_eq!(text.lines().count(), 65490);
+        assert!(!text.contains("suppressed"), "cap line in envelopes.ndjson");
+
+        let faults_out = &summary.faults_output;
+        assert_eq!(faults_out.envelopes, 65490);
+        assert_eq!(faults_out.envelopes_written, 130);
+        assert_eq!(faults_out.suppressed_by_frame_cap, 65360);
+        assert_eq!(faults_out.suppressed_by_budget, 0);
+        assert_eq!(faults_out.cap_lines_written, 2);
+        assert_eq!(faults_out.lines_written, 132);
+        assert_eq!(
+            faults_out.bytes_written,
+            std::fs::metadata(&faults_path)?.len()
+        );
+        assert!(!faults_out.budget_reached);
+        let envelopes_out = summary
+            .envelopes_output
+            .as_ref()
+            .ok_or("no envelopes_output")?;
+        assert_eq!(envelopes_out.envelopes_written, 65490);
+        assert!(!envelopes_out.budget_reached);
+        Ok(())
+    }
+
+    fn check_zero_budget(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+        let input = two_frame_input(dir)?;
+        let out_dir = dir.join("out");
+        let opts = CleanOptions {
+            max_fault_bytes: Some(0),
+            ..CleanOptions::default()
+        };
+        let summary: RunSummary = run_clean(&input, &out_dir, &opts)?;
+        assert!(summary.complete);
+        assert!(out_dir.join("run.json").exists());
+        assert_eq!(std::fs::metadata(out_dir.join("faults.jsonl"))?.len(), 0);
+
+        let faults_out = &summary.faults_output;
+        assert_eq!(faults_out.max_bytes, 0);
+        assert_eq!(faults_out.bytes_written, 0);
+        assert_eq!(faults_out.lines_written, 0);
+        assert_eq!(faults_out.envelopes_written, 0);
+        assert_eq!(faults_out.suppressed_by_frame_cap, 65360);
+        assert_eq!(faults_out.suppressed_by_budget, 130);
+        assert_eq!(faults_out.cap_lines_written, 0);
+        assert_eq!(faults_out.cap_lines_suppressed, 2);
+        assert!(faults_out.budget_reached);
+        assert_eq!(faults_out.budget_reached_at_frame, Some(0));
+        assert!(
+            summary.envelopes_output.is_none(),
+            "no envelopes file was asked for"
+        );
+        Ok(())
+    }
+
+    fn check_small_budget(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+        let input = two_frame_input(dir)?;
+        let out_dir = dir.join("out");
+        let budget: u64 = 10_000;
+        let opts = CleanOptions {
+            max_fault_bytes: Some(budget),
+            ..CleanOptions::default()
+        };
+        let summary = run_clean(&input, &out_dir, &opts)?;
+        assert!(summary.complete);
+
+        let faults_path = out_dir.join("faults.jsonl");
+        let size = std::fs::metadata(&faults_path)?.len();
+        let faults_out = &summary.faults_output;
+        assert!(
+            size <= budget,
+            "faults.jsonl is {size} bytes, over the {budget} byte budget"
+        );
+        assert_eq!(faults_out.bytes_written, size);
+        let text = std::fs::read_to_string(&faults_path)?;
+        assert_eq!(
+            u64::try_from(text.lines().count())?,
+            faults_out.lines_written
+        );
+        assert!(faults_out.lines_written > 0, "no line fitted the budget");
+        assert!(faults_out.budget_reached);
+        assert_eq!(faults_out.budget_reached_at_frame, Some(0));
+        let accounted = faults_out
+            .envelopes_written
+            .saturating_add(faults_out.suppressed_by_frame_cap)
+            .saturating_add(faults_out.suppressed_by_budget);
+        assert_eq!(faults_out.envelopes, accounted);
         Ok(())
     }
 }

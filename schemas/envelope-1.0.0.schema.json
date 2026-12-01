@@ -44,7 +44,11 @@
         "faults": { "type": "array", "items": { "$ref": "#/$defs/fault" } }
       }
     },
-    "raw_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" }
+    "raw_hex": { "type": ["string", "null"], "pattern": "^([0-9a-f]{2})*$" },
+    "suppressed": {
+      "type": "object", "additionalProperties": false, "required": ["recovered", "quarantined"],
+      "properties": { "recovered": { "type": "integer", "minimum": 0 }, "quarantined": { "type": "integer", "minimum": 0 } }
+    }
   },
   "$defs": {
     "span": { "type": ["object", "null"], "additionalProperties": false, "required": ["start", "length"],

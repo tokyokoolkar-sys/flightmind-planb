@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Number, Value as Json};
 
 use crate::block::{RecordOutcome, RecordStatus};
+use crate::clean::FRAME_LINE_CAP;
 use crate::codec::decode::{raw_value, select_content};
 use crate::codec::value::{Record, Value};
 use crate::fault::{Action, Fault, FaultCode, Severity};
@@ -56,6 +57,10 @@ pub struct Envelope {
     pub health: Health,
     /// Lowercase hex of the bytes in provenance.byte_span. None when byte_span is None.
     pub raw_hex: Option<String>,
+    /// Set only on the cap line of a frame whose envelopes were over the faults.jsonl cap
+    /// (ADR-001 addendum 8). Left out of every other envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed: Option<Suppressed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -99,6 +104,14 @@ pub struct Asterix {
     pub tod_seconds: Option<f64>,
     pub tod_source: Option<&'static str>,
     pub items: Map<String, Json>,
+}
+
+/// How many RECOVERED and QUARANTINED envelopes of one frame were left out of faults.jsonl by the
+/// per-frame cap. Serialised as the top-level suppressed object of a cap line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Suppressed {
+    pub recovered: u64,
+    pub quarantined: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -184,6 +197,7 @@ impl Envelope {
                 faults: record_faults(ctx, outcome),
             },
             raw_hex,
+            suppressed: None,
         }
     }
 
@@ -213,6 +227,7 @@ impl Envelope {
                 faults: vec![fault.clone()],
             },
             raw_hex,
+            suppressed: None,
         })
     }
 
@@ -239,7 +254,48 @@ impl Envelope {
                 faults: vec![fault.clone()],
             },
             raw_hex: None,
+            suppressed: None,
         })
+    }
+
+    /// The cap line of a frame: written to faults.jsonl after the frame's last envelope, never to
+    /// envelopes.ndjson. Its fault is WARN_FAULT_LINES_SUPPRESSED, and `suppressed` gives the counts.
+    pub fn lines_suppressed(ctx: &FrameCtx<'_>, suppressed: Suppressed) -> Envelope {
+        let detail = format!(
+            "{} RECOVERED and {} QUARANTINED envelopes of this frame are not in faults.jsonl \
+             (cap {} per status per frame); summary.json counts every record",
+            suppressed.recovered, suppressed.quarantined, FRAME_LINE_CAP
+        );
+        Envelope {
+            envelope_version: ENVELOPE_VERSION,
+            provenance: Provenance {
+                source_file: ctx.source_file.to_string(),
+                frame_index: ctx.frame.index,
+                block_index_in_frame: None,
+                record_index_in_block: None,
+                pcap_ts_ns: ctx.frame.ts_ns.to_string(),
+                net: None,
+                block_span: None,
+                byte_span: None,
+            },
+            asterix: unspecified_asterix(),
+            health: Health {
+                status: HealthStatus::Quarantined,
+                faults: vec![Fault {
+                    code: FaultCode::WarnFaultLinesSuppressed,
+                    item_path: None,
+                    byte_offset_in_block: None,
+                    frame_offset: None,
+                    file_offset: None,
+                    declared_len: None,
+                    remaining_bytes: None,
+                    action_taken: Action::None,
+                    detail: Some(detail),
+                }],
+            },
+            raw_hex: None,
+            suppressed: Some(suppressed),
+        }
     }
 }
 
