@@ -434,6 +434,7 @@ Changes from the brief's example, each with its reason:
 - `--envelopes <file>` writes every envelope. It is opt-in: at about 1.5 KB per record (estimate), 10M records would be about 15 GB.
 - Info faults (`INFO_SKIPPED_CATEGORY`, `INFO_SKIPPED_LINKTYPE`) and `WARN_TRAILING_PADDING` produce no envelope; they are counted in `summary.json`.
 - Envelopes are written to their files as they are made. No list of envelopes is kept for a frame, so memory does not grow with the records in a frame. A block's decoded records are held until the block ends, because a later failure turns earlier records RECOVERED (addendum 7).
+- **Disk growth on hostile input (accepted, addendum 7).** faults.jsonl is written on every run. Its size is not bounded by the input size. A block of 2-byte records with a lone tail byte gives about 480 times the input size in faults.jsonl (measured: 655,524 bytes of input gave 314,185,070 bytes of faults.jsonl, about 960 bytes per line). A 2 GB hostile file could therefore write about 1 TB of faults.jsonl, and about the same again with --envelopes. Memory stays bounded; a full disk stops the run with an I/O error and leaves .partial files (restart, not resume). Accepted for Work Order 1 by Kool, because real recordings have few records per tail-failed block.
 
 ### Flat columnar mapping (Parquet / Arrow)
 
