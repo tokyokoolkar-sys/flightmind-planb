@@ -400,17 +400,19 @@ Changes from the brief's example, each with its reason:
 
 - One row per envelope.
 - Parquet is analysis-only. Re-encoding always starts from `raw_block` plus the record's byte span, never from Parquet columns.
-- The column list is produced by `flat_columns(&CategorySpec) -> Vec<ColumnDef>` in `flat.rs`, so it follows the spec instead of being typed by hand.
+- The column list is produced by `flat_columns(&RegisteredSpec) -> Vec<ColumnDef>` in `flat.rs`, so it follows the spec instead of being typed by hand. `flatten(&[ColumnDef], &Envelope) -> Result<Vec<FlatValue>, FlatError>` gives one dense row per envelope: cell `i` belongs to column `i`.
 
 | Group | Columns (Arrow type) |
 |---|---|
-| Provenance | `envelope_version` utf8-dict; `source_file` utf8-dict; `frame_index` uint64; `block_index_in_frame` uint16?; `record_index_in_block` uint16?; `pcap_ts_ns` timestamp(ns, UTC); `src_ip`, `dst_ip` utf8-dict; `src_port`, `dst_port` uint16; `protocol` utf8-dict; `block_start`, `block_length`, `byte_start`, `byte_length` uint32 |
-| ASTERIX summary | `category` uint8?; `edition`, `ref_edition` utf8-dict; `edition_confidence` float32; `spec_source`, `spec_rev` utf8-dict; `sac`, `sic` uint8?; `tod_seconds` float64?; `tod_source` utf8-dict? |
-| Health | `status` utf8-dict; `fault_count` uint16; `first_fault_code` utf8-dict?; `faults_json` utf8? |
-| Raw | `raw_block` binary (not hex) |
+| Provenance | `envelope_version` utf8-dict; `source_file` utf8-dict; `frame_index` uint64; `block_index_in_frame` uint16?; `record_index_in_block` uint16?; `pcap_ts_ns` timestamp(ns, UTC); `src_ip`, `dst_ip` utf8-dict?; `src_port`, `dst_port` uint16?; `protocol` utf8-dict?; `block_start`, `block_length`, `byte_start`, `byte_length` uint32? |
+| ASTERIX summary | `category` uint8?; `edition`, `ref_edition` utf8-dict?; `edition_confidence` float32?; `spec_source`, `spec_rev` utf8-dict?; `sac`, `sic` uint8?; `tod_seconds` float64?; `tod_source` utf8-dict? |
+| Health | `status` utf8-dict; `fault_count` uint16; `first_fault_code` utf8-dict?; `faults_json` utf8 |
+| Raw | `raw_block` binary? (not hex) |
 | Item leaves | `i021_<item>_<sub>[_<sub>…]`, lowercase, e.g. `i021_130_lat`, `i021_040_atp`, `i021_re_bps_bps`. Quantity → float64. Raw, Integer and Table → int64 (uint64 for unsigned values over 63 bits). String → utf8. All nullable. |
 | Not flattened | Repetitive items become `i021_<item>_json` utf8 (`i021_110_tid_json`, `i021_250_json`). SP becomes `i021_sp_hex` utf8, or flattened with an `i021_sp_<overlayid>_` prefix when an overlay is active. |
 
+Explicit items: every Explicit item (RE, SP, Plain) gets `<prefix>_hex` utf8 from its raw bytes (`i021_re_hex`, `i021_sp_hex`). RE also gets its REF leaves when the REF layout is attached. They are named `i<category>_re_` plus the REF path in lower case (`i021_re_bps_bps`, `i021_re_mes_sum_m5`).
+Nullable (`?` in the table): a column is nullable when its envelope field can be null. Item leaves are all nullable. `faults_json` is not.
 Rule for flattening: everything is flattened except Repetitive items. Column names must be unique, and every leaf outside a Repetitive item maps to exactly one column. Step 11 tests both.
 
 ### LLM-analysis safety design (applies to Work Order 3 and any LLM feature)
@@ -604,7 +606,7 @@ All paths are relative to `E:\ataspace\playground\flightmind-planb`. A "pass" me
 **14. Flat column mapping**
 - Files: `src/flat.rs`, `docs/flat-columns-cat021-2.4.md`, `tests/flat.rs`.
 - Change:
-  - `flat_columns(&CategorySpec) -> Vec<ColumnDef{name, arrow_type, nullable, source_path}>` and `flatten(&Envelope) -> Vec<(usize, FlatValue)>`, per the mapping table.
+  - `flat_columns(&RegisteredSpec) -> Vec<ColumnDef{name, arrow_type, nullable, source_path, source}>` and `flatten(&[ColumnDef], &Envelope) -> Result<Vec<FlatValue>, FlatError>`, per the mapping table.
   - A test writes the Markdown table into the doc file so the doc cannot drift.
 - Check: `cargo test -p flightmind-core --test flat` passes. Required tests:
   - column names are unique;

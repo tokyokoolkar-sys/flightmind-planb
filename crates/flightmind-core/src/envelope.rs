@@ -680,7 +680,7 @@ fn fault_text(fault: &Fault) -> String {
 }
 
 /// The name of a code as the ADR writes it, such as `ERR_EXPLICIT_UNDERFLOW`.
-fn code_name(code: FaultCode) -> String {
+pub(crate) fn code_name(code: FaultCode) -> String {
     serde_json::to_value(code)
         .ok()
         .and_then(|value| value.as_str().map(str::to_owned))

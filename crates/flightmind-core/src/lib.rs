@@ -14,6 +14,7 @@ pub mod block;
 pub mod codec;
 pub mod envelope;
 pub mod fault;
+pub mod flat;
 pub mod frame;
 pub mod sink;
 pub mod spec;
