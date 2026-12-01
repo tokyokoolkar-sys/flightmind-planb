@@ -911,6 +911,28 @@ mod tests {
     }
 
     #[test]
+    fn nesting_32_loads_33_is_invalid() {
+        // Variation depth counts from 1. Each Group adds one level, so 31 Groups around an Element
+        // is 32 levels and 32 Groups is 33.
+        let groups = |count: usize| {
+            let mut variation = element(8);
+            for n in 1..=count {
+                variation = json!({"tag": "Group", "contents": [
+                    {"tag": "Item", "contents": item(&format!("G{n}"), variation)}
+                ]});
+            }
+            variation
+        };
+        assert!(variation_from_value(&groups(31), "", 1).is_ok());
+        match variation_from_value(&groups(32), "", 1) {
+            Err(SpecError::Invalid { rule, .. }) => {
+                assert_eq!(rule, "nesting is deeper than 32 levels");
+            }
+            other => panic!("expected Invalid for nesting, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn quantity_lsb_of_zero_is_invalid() {
         let lsb = json!({"tag": "NumInt", "contents": 0});
         let json = basic(

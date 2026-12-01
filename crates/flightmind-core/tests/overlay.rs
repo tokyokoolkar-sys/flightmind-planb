@@ -421,3 +421,80 @@ fn matched_re_overlay_decodes_the_re_item_under_the_overlay() -> Result<(), Box<
     );
     Ok(())
 }
+
+/// One 8-bit raw element, the innermost variation of the nesting tests.
+fn leaf() -> Json {
+    json!({"tag": "Element", "contents": {
+        "bitSize": 8,
+        "rule": {"tag": "ContextFree", "contents": {"tag": "ContentRaw", "contents": []}}
+    }})
+}
+
+/// A Group with one field, `inner`.
+fn group(inner: Json) -> Json {
+    json!({"tag": "Group", "contents": [
+        {"tag": "Item", "contents": {"name": "G", "rule": {"tag": "ContextFree", "contents": inner}}}
+    ]})
+}
+
+/// A Repetitive of one-byte regular repeats of `inner`.
+fn rep(inner: Json) -> Json {
+    json!({"tag": "Repetitive", "contents": {
+        "type": {"tag": "RepetitiveRegular", "contents": {"byteSize": 1}},
+        "variation": inner
+    }})
+}
+
+/// `wrap` applied `n` times to the leaf.
+fn nested(n: usize, wrap: fn(Json) -> Json) -> Json {
+    (0..n).fold(leaf(), |variation, _| wrap(variation))
+}
+
+/// A temporary directory holding one overlay whose layout item variation is `variation`.
+fn nested_overlay(name: &str, variation: Json) -> Result<TempDir, Box<dyn Error>> {
+    let dir = TempDir::new(name)?;
+    let mut doc = example_doc()?;
+    set(
+        &mut doc,
+        "/layout/contents/items/0/rule/contents",
+        variation,
+    )?;
+    dir.write("nested.overlay.json", &serde_json::to_string(&doc)?)?;
+    Ok(dir)
+}
+
+#[test]
+fn nesting_23_groups_loads() -> Result<(), Box<dyn Error>> {
+    let dir = nested_overlay("nesting-23-groups", nested(23, group))?;
+    let _registry = SpecRegistry::with_overlay_dir(dir.path())?;
+    Ok(())
+}
+
+#[test]
+fn nesting_24_groups_is_a_format_error() -> Result<(), Box<dyn Error>> {
+    let dir = nested_overlay("nesting-24-groups", nested(24, group))?;
+    match load_error(&dir)? {
+        OverlayError::Format { msg, .. } => {
+            assert!(msg.contains("recursion limit exceeded"), "{msg}");
+        }
+        other => return Err(format!("expected Format, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn nesting_32_repetitives_is_a_spec_error() -> Result<(), Box<dyn Error>> {
+    let dir = nested_overlay("nesting-32-repetitives", nested(32, rep))?;
+    match load_error(&dir)? {
+        OverlayError::Spec { source, .. } => {
+            assert!(
+                source
+                    .to_string()
+                    .contains("nesting is deeper than 32 levels"),
+                "{source}"
+            );
+        }
+        other => return Err(format!("expected Spec, got {other:?}").into()),
+    }
+    Ok(())
+}
