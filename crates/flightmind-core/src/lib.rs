@@ -12,7 +12,9 @@
 pub mod bits;
 pub mod block;
 pub mod codec;
+pub mod envelope;
 pub mod fault;
 pub mod frame;
 pub mod sink;
 pub mod spec;
+pub mod summary;

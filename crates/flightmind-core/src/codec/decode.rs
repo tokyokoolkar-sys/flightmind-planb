@@ -6,10 +6,12 @@ use crate::bits::{BitReader, FX_BIT};
 use crate::codec::value::{DecodeCtx, Record, RecordFault, Value};
 use crate::fault::{Action, Fault, FaultCode};
 use crate::spec::ir::{
-    fx_max_bytes, CategorySpec, Constraint, Content, ExplicitKind, Field, FspecKind, ItemDef,
-    Rational, RegisteredSpec, RepKind, Rule, Variation,
+    fx_max_bytes, CategorySpec, Constraint, Content, Edition, ExplicitKind, Field, FspecKind,
+    ItemDef, Rational, RegisteredSpec, RepKind, Rule, Variation,
 };
+use crate::spec::overlay::{select, LoadedOverlay, OverlayKind};
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// Bytes before the record body in a block: the category octet and the 2-octet LEN.
 const BLOCK_HEADER_LEN: usize = 3;
@@ -20,7 +22,7 @@ const BLOCK_HEADER_LEN: usize = 3;
 #[allow(clippy::result_large_err)]
 pub fn decode_record(
     spec: &RegisteredSpec,
-    _ctx: &DecodeCtx,
+    ctx: &DecodeCtx<'_>,
     body: &[u8],
     start: usize,
 ) -> Result<(Record, usize), RecordFault> {
@@ -28,6 +30,10 @@ pub fn decode_record(
     let mut cx = Cx {
         base: start.saturating_add(BLOCK_HEADER_LEN),
         re: spec.re.as_ref(),
+        overlays: ctx.overlays(),
+        category: spec.spec.category,
+        edition: &spec.spec.edition,
+        source: None,
         faults: Vec::new(),
         deferred: Vec::new(),
     };
@@ -91,6 +97,13 @@ struct Cx<'s> {
     base: usize,
     /// The REF Expansion used for RE items. None inside an RE, so REF content stays raw.
     re: Option<&'s CategorySpec>,
+    /// Overlays of the registry. Empty inside an Explicit window, so overlays do not nest.
+    overlays: &'s [LoadedOverlay],
+    /// Category and edition of the spec being decoded, which select the overlay.
+    category: u8,
+    edition: &'s Edition,
+    /// SAC and SIC of the record, read from I010 before the first Explicit item.
+    source: Option<(u8, u8)>,
     faults: Vec<Fault>,
     deferred: Vec<Deferred<'s>>,
 }
@@ -161,6 +174,16 @@ fn decode_items<'s>(
         }
     }
     for item in selected {
+        if path.is_empty()
+            && cx.source.is_none()
+            && !cx.overlays.is_empty()
+            && matches!(item.variation, Variation::Explicit { .. })
+        {
+            cx.source = match crate::summary::sac_sic(items) {
+                (Some(sac), Some(sic)) => Some((sac, sic)),
+                _ => None,
+            };
+        }
         let item_path = join_path(path, &item.name);
         let value = decode_variation(cx, reader, &item.variation, &item_path)?;
         items.push((item.name.clone(), value));
@@ -616,23 +639,38 @@ fn decode_explicit<'s>(
     if content_len == 0 {
         cx.faults
             .push(warning(FaultCode::WarnExplicitEmpty, path, offset, None));
-        return Ok(Value::Explicit { raw, decoded: None });
+        return Ok(Value::Explicit {
+            raw,
+            decoded: None,
+            overlay: None,
+        });
     }
-    let decoded = match (kind, cx.re) {
-        (ExplicitKind::ReservedExpansion, Some(re)) => {
-            decode_reserved(cx, re, window, window_base, path, offset)
-        }
-        // Plain and SpecialPurpose stay raw. SpecialPurpose gets its overlay in step 12.
+    let overlay_kind = match kind {
+        ExplicitKind::SpecialPurpose => Some(OverlayKind::Sp),
+        ExplicitKind::ReservedExpansion => Some(OverlayKind::Re),
+        ExplicitKind::Plain => None,
+    };
+    let overlay =
+        overlay_kind.and_then(|k| select(cx.overlays, cx.category, cx.edition, k, cx.source));
+    let layout = match (kind, overlay) {
+        (_, Some(overlay)) => Some(&overlay.layout),
+        (ExplicitKind::ReservedExpansion, None) => cx.re,
         _ => None,
     };
-    Ok(Value::Explicit { raw, decoded })
+    let decoded = layout.and_then(|l| decode_window(cx, l, window, window_base, path, offset));
+    Ok(Value::Explicit {
+        raw,
+        decoded,
+        overlay: overlay.map(|o| Arc::clone(&o.label)),
+    })
 }
 
-/// Decodes the REF content inside an RE window. A fault here is contained: the RE stays raw and
-/// the record goes on, because the window bounds the damage. Returns None when it stays raw.
-fn decode_reserved<'s>(
+/// Decodes the content inside an Explicit window against `layout`: the REF Expansion for an RE,
+/// or an overlay layout. A fault here is contained: the window stays raw and the record goes on,
+/// because the window bounds the damage. Returns None when it stays raw.
+fn decode_window<'s>(
     cx: &mut Cx<'s>,
-    re: &'s CategorySpec,
+    layout: &'s CategorySpec,
     window: &[u8],
     window_base: usize,
     path: &str,
@@ -641,6 +679,10 @@ fn decode_reserved<'s>(
     let mut inner = Cx {
         base: window_base,
         re: None,
+        overlays: &[],
+        category: cx.category,
+        edition: cx.edition,
+        source: None,
         faults: Vec::new(),
         deferred: Vec::new(),
     };
@@ -649,8 +691,8 @@ fn decode_reserved<'s>(
     if let Err(fault) = decode_items(
         &mut inner,
         &mut reader,
-        &re.slots,
-        &re.fspec,
+        &layout.slots,
+        &layout.fspec,
         path,
         false,
         &mut items,
@@ -713,7 +755,7 @@ fn resolve_deferred(deferred: &[Deferred<'_>], record: &Record) -> Vec<Fault> {
 
 /// The content a Dependent rule selects. Every path must resolve to a value that fits in i64.
 /// If one does not, or no case matches, the default is used.
-fn select_content<'s>(rule: &'s Rule<Content>, record: &Record) -> &'s Content {
+pub(crate) fn select_content<'s>(rule: &'s Rule<Content>, record: &Record) -> &'s Content {
     match rule {
         Rule::ContextFree(content) => content,
         Rule::Dependent {
@@ -793,7 +835,7 @@ fn range_fault(range: Check, path: &str, offset: Option<u32>, raw: u64) -> Optio
 }
 
 /// The raw bits as a signed or unsigned integer. Signed values are sign-extended from `bit_size`.
-fn raw_value(raw: u64, bit_size: u16, signed: bool) -> Option<i128> {
+pub(crate) fn raw_value(raw: u64, bit_size: u16, signed: bool) -> Option<i128> {
     let unsigned = i128::from(raw);
     if !signed {
         return Some(unsigned);
@@ -1169,7 +1211,7 @@ mod tests {
         let (record, consumed) = decode(&spec, &body).expect("record decodes");
         assert_eq!(consumed, 256);
         match record.get("P") {
-            Some(Value::Explicit { raw, decoded }) => {
+            Some(Value::Explicit { raw, decoded, .. }) => {
                 assert_eq!(raw.len(), 254);
                 assert!(decoded.is_none());
             }
@@ -1474,7 +1516,8 @@ mod tests {
             record.get("P"),
             Some(&Value::Explicit {
                 raw: Vec::new(),
-                decoded: None
+                decoded: None,
+                overlay: None,
             })
         );
     }
@@ -1493,7 +1536,8 @@ mod tests {
             record.get("SP"),
             Some(&Value::Explicit {
                 raw: vec![4, 5],
-                decoded: None
+                decoded: None,
+                overlay: None,
             })
         );
     }
@@ -1513,6 +1557,7 @@ mod tests {
             Some(Value::Explicit {
                 raw,
                 decoded: Some(decoded),
+                ..
             }) => {
                 assert_eq!(raw.len(), 3);
                 match decoded.as_ref() {
@@ -1540,7 +1585,7 @@ mod tests {
         assert_eq!(codes(&record.faults), [FaultCode::ErrExplicitUnderflow]);
         assert_eq!(record.faults[0].action_taken, Action::KeptRaw);
         match record.get("RE") {
-            Some(Value::Explicit { raw, decoded }) => {
+            Some(Value::Explicit { raw, decoded, .. }) => {
                 assert_eq!(raw.len(), 5);
                 assert!(decoded.is_none());
             }
@@ -1564,7 +1609,7 @@ mod tests {
         );
         assert_eq!(record.faults[0].action_taken, Action::KeptRaw);
         match record.get("RE") {
-            Some(Value::Explicit { raw, decoded }) => {
+            Some(Value::Explicit { raw, decoded, .. }) => {
                 assert_eq!(raw.len(), 2);
                 assert!(decoded.is_none());
             }
@@ -1604,6 +1649,10 @@ mod tests {
         Cx {
             base: 0,
             re: None,
+            overlays: &[],
+            category: 21,
+            edition: &Edition { major: 2, minor: 4 },
+            source: None,
             faults: Vec::new(),
             deferred: Vec::new(),
         }
@@ -1733,129 +1782,5 @@ mod tests {
             record.faults[0].detail.as_deref(),
             Some("value could not be compared exactly (i128 overflow)")
         );
-    }
-
-    /// A CAT021 record worked out by hand from the vendored spec JSON
-    /// (`specs/asterix-specs/cat021-2.4.json` and `ref021-1.4.json`), not from the decoder.
-    ///
-    /// FSPEC. Present FRNs: 1 I010, 2 I040, 6 I130, 11 I080, 29 I170, 48 RE. Each octet holds
-    /// 7 presence bits, the first at 0x80, and FX in bit 0x01.
-    ///   octet 1 (FRN 1-7):   FRN 1, 2, 6 -> 0x80|0x40|0x04 = 0xC4, FX set -> 0xC5
-    ///   octet 2 (FRN 8-14):  FRN 11 is the 4th bit -> 0x10, FX set -> 0x11
-    ///   octet 3 (FRN 15-21): none, FX set -> 0x01
-    ///   octet 4 (FRN 22-28): none, FX set -> 0x01
-    ///   octet 5 (FRN 29-35): FRN 29 is the 1st bit -> 0x80, FX set -> 0x81
-    ///   octet 6 (FRN 36-42): none, FX set -> 0x01
-    ///   octet 7 (FRN 43-49): FRN 48 is the 6th bit -> 0x04, FX clear
-    ///
-    /// I010 (Group of SAC and SIC, 8 bits each). SAC = 0x35, SIC = 0x0C. Bytes: 35 0C.
-    ///
-    /// I040 (Extended: three 7-bit groups, each followed by an FX bit). Group 1: ATP = 000
-    /// (24-bit ICAO address), ARC = 01 (100 ft), RC = 0, RAB = 1, so 0000101 with FX 1 -> 0x0B.
-    /// Group 2: DCR = 1, GBS = 0, SIM = 0, TST = 0, SAA = 1, CL = 10 (No information), so
-    /// 1000110 with FX 0 -> 0x8C. Two groups are present, which is one extension. Bytes: 0B 8C.
-    ///
-    /// I130 (Group of LAT and LON, 24 bits each, signed, lsb 180/2^23 degrees).
-    /// LAT raw 0x100000 = 2^20; 2^20 x 180 / 2^23 = 22.5 degrees. Bytes: 10 00 00.
-    /// LON raw 0xE00000; as signed 24-bit that is 0xE00000 - 2^24 = -2^21, and
-    /// -2^21 x 180 / 2^23 = -45 degrees. Bytes: E0 00 00.
-    ///
-    /// I080 (Element, 24 bits, raw). 0x4840D6. Bytes: 48 40 D6.
-    ///
-    /// I170 (Element, 48 bits, ICAO string). Eight 6-bit codes 1 to 8, most significant bit
-    /// first: 000001 000010 000011 000100 000101 000110 000111 001000 = 0x0420C41461C8.
-    /// The vendored JSON has no ICAO character table, so only the raw bits are asserted.
-    /// Bytes: 04 20 C4 14 61 C8.
-    ///
-    /// RE (Explicit, Reserved Expansion). L counts itself, so L = 4 for 3 content bytes.
-    /// Content: the REF FSPEC 0x80 (fixed, 1 octet, no FX; FRN 1 is BPS), then BPS. The BPS
-    /// group has a 4-bit Spare of 0 and BPS, 12 bits unsigned, raw 2132 = 0x854. lsb 1/10 hPa
-    /// gives 213.2 hPa above 800 hPa, within the limits 0 to 819/2 (409.5). Bits 0000 1000 0101
-    /// 0100 are bytes 08 54. Bytes: 04 80 08 54.
-    ///
-    /// Record length: 7 + 2 + 2 + 6 + 3 + 6 + 4 = 30 bytes.
-    #[test]
-    fn record_i010_i040_i130_i080_i170_re_bps_decodes_to_the_values_worked_out_by_hand() {
-        let registry = registry();
-        let spec = registry.get(21).expect("CAT021 is loaded");
-        let body: [u8; 30] = [
-            0xC5, 0x11, 0x01, 0x01, 0x81, 0x01, 0x04, // FSPEC
-            0x35, 0x0C, // I010
-            0x0B, 0x8C, // I040
-            0x10, 0x00, 0x00, 0xE0, 0x00, 0x00, // I130
-            0x48, 0x40, 0xD6, // I080
-            0x04, 0x20, 0xC4, 0x14, 0x61, 0xC8, // I170
-            0x04, 0x80, 0x08, 0x54, // RE
-        ];
-        let (record, consumed) = decode(spec, &body).expect("record decodes");
-        assert_eq!(consumed, 30);
-
-        let element = |raw: u64| Value::Element { raw };
-        let field = |name: &str, value: Value| (name.to_string(), value);
-        let expected = vec![
-            field(
-                "010",
-                Value::Group {
-                    items: vec![field("SAC", element(0x35)), field("SIC", element(0x0C))],
-                    spares: Vec::new(),
-                },
-            ),
-            field(
-                "040",
-                Value::Extended {
-                    groups_present: 2,
-                    items: vec![
-                        field("ATP", element(0)),
-                        field("ARC", element(1)),
-                        field("RC", element(0)),
-                        field("RAB", element(1)),
-                        field("DCR", element(1)),
-                        field("GBS", element(0)),
-                        field("SIM", element(0)),
-                        field("TST", element(0)),
-                        field("SAA", element(1)),
-                        field("CL", element(2)),
-                    ],
-                    spares: Vec::new(),
-                },
-            ),
-            field(
-                "130",
-                Value::Group {
-                    items: vec![
-                        field("LAT", element(0x10_0000)),
-                        field("LON", element(0xE0_0000)),
-                    ],
-                    spares: Vec::new(),
-                },
-            ),
-            field("080", element(0x48_40D6)),
-            field("170", element(0x0420_C414_61C8)),
-            field(
-                "RE",
-                Value::Explicit {
-                    raw: vec![0x80, 0x08, 0x54],
-                    decoded: Some(Box::new(Value::Compound {
-                        items: vec![field(
-                            "BPS",
-                            Value::Group {
-                                items: vec![field("BPS", element(0x854))],
-                                spares: vec![0],
-                            },
-                        )],
-                    })),
-                },
-            ),
-        ];
-        assert_eq!(record.items, expected);
-        assert!(
-            record
-                .faults
-                .iter()
-                .all(|fault| fault.code.severity() != crate::fault::Severity::Error),
-            "no error-severity fault: {:?}",
-            record.faults
-        );
-        assert!(record.faults.is_empty(), "{:?}", record.faults);
     }
 }

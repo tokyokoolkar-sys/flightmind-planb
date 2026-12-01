@@ -216,11 +216,16 @@ fn variation_strategy(variation: &Variation, re: &[Option<ItemDef>]) -> BoxedStr
                     .prop_map(|items| Value::Explicit {
                         raw: Vec::new(),
                         decoded: Some(Box::new(Value::Compound { items })),
+                        overlay: None,
                     })
                     .boxed()
             }
             ExplicitKind::Plain | ExplicitKind::SpecialPurpose => vec(any::<u8>(), 0..=254)
-                .prop_map(|raw| Value::Explicit { raw, decoded: None })
+                .prop_map(|raw| Value::Explicit {
+                    raw,
+                    decoded: None,
+                    overlay: None,
+                })
                 .boxed(),
         },
         Variation::Compound { slots } => items_strategy(slots, re)
@@ -252,7 +257,7 @@ fn fill_raw(value: &mut Value, ref_root: &RegisteredSpec) -> Result<(), EncodeEr
             }
             Ok(())
         }
-        Value::Explicit { raw, decoded } => {
+        Value::Explicit { raw, decoded, .. } => {
             if let Some(inner) = decoded {
                 if let Value::Compound { items } = inner.as_ref() {
                     let content = Record {
@@ -359,6 +364,7 @@ fn hand_built_cat021_record_encodes_to_the_bytes_worked_out_by_hand() -> Result<
                         },
                     )],
                 })),
+                overlay: None,
             },
         ),
     ];

@@ -1,0 +1,35 @@
+{
+  "overlay_format": "1.0.0",
+  "id": "example-sp",
+  "version": "1.0.0",
+  "title": "Example SP overlay: one 16-bit raw item for SAC/SIC 0/0",
+  "target": { "category": 21, "edition": "2.4" },
+  "kind": "sp",
+  "match": { "sac_sic": [[0, 0]] },
+  "layout": {
+    "tag": "AsterixExpansion",
+    "contents": {
+      "category": 21,
+      "edition": { "major": 2, "minor": 4 },
+      "fspecByteSize": 1,
+      "items": [
+        {
+          "name": "DATA16",
+          "rule": {
+            "tag": "ContextFree",
+            "contents": {
+              "tag": "Element",
+              "contents": {
+                "bitSize": 16,
+                "rule": {
+                  "tag": "ContextFree",
+                  "contents": { "tag": "ContentRaw", "contents": [] }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

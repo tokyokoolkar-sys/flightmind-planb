@@ -1,6 +1,8 @@
 //! Decoded values and the record they make up (ADR-001, "Decoded value (internal type)").
 //! Exact types: see plan step 7 (addendum 3).
 use crate::fault::{Fault, FaultCode};
+use crate::spec::overlay::LoadedOverlay;
+use std::sync::Arc;
 
 /// One decoded item. Raw bits are kept so that re-encoding is byte-exact.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +26,15 @@ pub enum Value {
         elements: Vec<Value>,
     },
     /// `raw` is the content after the length octet (0..=254 bytes); L = raw.len() + 1.
-    /// `decoded`: RE expansion content as `Value::Compound`; None for Plain, SP without overlay, or a contained inner fault.
+    /// `decoded`: the content as `Value::Compound` when an RE layout or an overlay decoded it; None
+    /// for Plain, SP without overlay, or a contained inner fault.
+    /// `overlay`: the key is always present. It is the label `<id>@<version>` of the overlay
+    /// applied to this content, whether decoding succeeded or failed, and None when no overlay
+    /// was applied.
     Explicit {
         raw: Vec<u8>,
         decoded: Option<Box<Value>>,
+        overlay: Option<Arc<str>>,
     },
     /// Present items in FRN order.
     Compound {
@@ -86,16 +93,26 @@ fn child<'v>(value: &'v Value, name: &str) -> Option<&'v Value> {
         .map(|(_, child)| child)
 }
 
-/// Context for decoding. Step 12 adds the overlay lookup.
-#[derive(Debug, Clone, Default)]
-pub struct DecodeCtx {
-    _reserved: (),
+/// Context for decoding. It borrows the overlays of a registry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DecodeCtx<'r> {
+    overlays: &'r [LoadedOverlay],
 }
 
-impl DecodeCtx {
+impl DecodeCtx<'static> {
     /// A context with no overlays loaded.
-    pub fn none() -> DecodeCtx {
-        DecodeCtx { _reserved: () }
+    pub fn none() -> DecodeCtx<'static> {
+        DecodeCtx { overlays: &[] }
+    }
+}
+
+impl<'r> DecodeCtx<'r> {
+    pub fn with_overlays(overlays: &'r [LoadedOverlay]) -> DecodeCtx<'r> {
+        DecodeCtx { overlays }
+    }
+
+    pub fn overlays(&self) -> &'r [LoadedOverlay] {
+        self.overlays
     }
 }
 

@@ -123,7 +123,7 @@ pub struct Rational { num: i64, den: i64 }             // normalised: den > 0, g
 - Elements are 1..=64 bits for every content type. Larger is a `SpecError` in Work Order 1.
 - Numbers are evaluated exactly into `Rational`: `NumDiv` by zero, `NumPow` with a negative exponent, or any i64 overflow is a `SpecError`. Quantity `lsb` must be > 0.
 - `Dependent` is allowed only on content, never on a variation. CAT021 2.4 needs only content-level `Dependent`.
-- Nesting is at most 32 levels deep. An unknown JSON tag is rejected with its path.
+- Nesting is at most 32 variation levels deep (the variation of a catalogue item is level 1). An unknown JSON tag is rejected with its path. Every spec document is first parsed by serde_json, which allows at most 127 nested JSON arrays and objects and has no setter for this; a deeper document fails before the 32-level check runs.
 - RE attachment: the REF Expansion's category equals the Basic's, and the Basic has exactly one `ReservedExpansion` slot.
 
 **Decoded value (internal type):**
@@ -187,7 +187,7 @@ The decoder works over `body = block[3..len]`, with `c = 0`. Each `decode_record
 
 Rows are evaluated top to bottom; first match wins.
 
-**Padding result.** At record level, an FSPEC with no presence bits followed only by `0x00` to the end of `body` makes `decode_record` return `Ok` with a `Record` whose `items` is empty and whose `faults` is exactly one `WARN_TRAILING_PADDING` (action `NONE`, `byte_offset_in_block = 3 + start`, `remaining_bytes = body.len() - start`). Consumed is `body.len() - start`. `decode_block` treats it as the end of the block: no record envelope; the fault is written to `faults.jsonl` and counted in `summary.json`; the frame stays clean. Padding never applies inside a Compound or an RE window. An all-zero FSPEC there is `ERR_FSPEC_EMPTY`, which inside RE is contained as `ERR_EXPLICIT_CONTENT_INVALID` with `KEPT_RAW`.
+**Padding result.** At record level, an FSPEC with no presence bits followed only by `0x00` to the end of `body` makes `decode_record` return `Ok` with a `Record` whose `items` is empty and whose `faults` is exactly one `WARN_TRAILING_PADDING` (action `NONE`, `byte_offset_in_block = 3 + start`, `remaining_bytes = body.len() - start`). Consumed is `body.len() - start`. `decode_block` treats it as the end of the block: no record envelope; the fault is counted in `summary.json` and produces no envelope; the frame stays clean. Padding never applies inside a Compound or an RE window. An all-zero FSPEC there is `ERR_FSPEC_EMPTY`, which inside RE is contained as `ERR_EXPLICIT_CONTENT_INVALID` with `KEPT_RAW`.
 
 **Item rules (items decode in UAP order; every read is bounded by the end of `body`):**
 
@@ -303,7 +303,8 @@ Each fixture is built from known-good CAT021 hex records. For F5 to F12, a good 
 - An overlay with a `match` beats a global overlay, and a global overlay beats the built-in spec.
 - Overlays cannot replace standard catalogue items.
 - Directory handling: files matching `*.overlay.json` directly in `--overlay-dir`, no recursion, at most 1 MB each, sorted by name.
-- IR limits apply: nesting at most 32 levels, numeric elements at most 64 bits, `RepetitiveRegular` byteSize at most 2.
+- IR limits apply: nesting at most 32 variation levels, numeric elements at most 64 bits, `RepetitiveRegular` byteSize at most 2.
+- serde_json's limit of 127 nested JSON arrays and objects applies first and gives OverlayError::Format ("recursion limit exceeded"). For nested Groups it allows at most 23 levels. Cheaper shapes such as nested Repetitives can still reach the 32-level check, which gives OverlayError::Spec.
 - Envelopes from an overlay carry `spec_source: "custom-overlay"` and `spec_rev: "<id>@<version>"`.
 
 ### Canonical Record Envelope (`schemas/envelope-1.0.0.schema.json`)
@@ -420,6 +421,7 @@ Changes from the brief's example, each with its reason:
 - `faults.jsonl` has one envelope per `RECOVERED` or `QUARANTINED` record or block.
 - Warnings on `OK` records are counted in `summary.json` only, so a file full of warnings does not produce gigabytes of output.
 - `--envelopes <file>` writes every envelope. It is opt-in: at about 1.5 KB per record (estimate), 10M records would be about 15 GB.
+- Info faults (`INFO_SKIPPED_CATEGORY`, `INFO_SKIPPED_LINKTYPE`) and `WARN_TRAILING_PADDING` produce no envelope; they are counted in `summary.json`.
 
 ### Flat columnar mapping (Parquet / Arrow)
 

@@ -266,8 +266,21 @@ fn encode_variation(
         (Variation::Repetitive { kind, element }, Value::Repetitive { elements }) => {
             encode_repetitive(out, kind, element, elements, path)
         }
-        (Variation::Explicit { kind }, Value::Explicit { raw, decoded }) => {
-            encode_explicit(out, kind, raw, decoded.as_deref(), path)
+        (
+            Variation::Explicit { kind },
+            Value::Explicit {
+                raw,
+                decoded,
+                overlay,
+            },
+        ) => {
+            // An Explicit decoded by an overlay is written from raw; the encoder has no overlay specs.
+            let decoded = if overlay.is_some() {
+                None
+            } else {
+                decoded.as_deref()
+            };
+            encode_explicit(out, kind, raw, decoded, path)
         }
         (Variation::Compound { slots }, Value::Compound { items }) => {
             encode_items(out, slots, &FspecKind::Fx, items, path)
@@ -574,6 +587,7 @@ mod tests {
         let value = Value::Explicit {
             raw: vec![1, 2],
             decoded: None,
+            overlay: None,
         };
         let bytes = encode_record(&spec, &record(vec![("P", value.clone())]));
         assert_eq!(bytes, Ok(vec![0x80, 3, 1, 2]));
@@ -593,12 +607,14 @@ mod tests {
         let at_limit = Value::Explicit {
             raw: vec![7; 254],
             decoded: None,
+            overlay: None,
         };
         let bytes = encode_record(&spec, &record(vec![("P", at_limit)])).expect("254 fits");
         assert_eq!(bytes.get(1), Some(&255));
         let over = Value::Explicit {
             raw: vec![7; 255],
             decoded: None,
+            overlay: None,
         };
         assert_eq!(
             encode_record(&spec, &record(vec![("P", over)])),

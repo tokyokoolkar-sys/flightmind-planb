@@ -60,6 +60,7 @@ pub struct Frame {
     pub index: u64,
     /// Byte position of the record header in the file, counting from 0.
     pub file_offset: u64,
+    /// Nanoseconds since the Unix epoch. At most 4_294_971_589_967_295_000 (classic pcap with ts_sec and ts_frac both u32::MAX), so it always has 19 digits or fewer, as envelope-1.0.0 requires.
     pub ts_ns: u64,
     pub linktype: i32,
     pub origlen: u32,
@@ -859,6 +860,42 @@ mod tests {
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(data);
         Ok(out)
+    }
+
+    #[test]
+    fn frame_classic_microsecond_timestamp_at_the_u32_maximum_is_the_pcap_bound() -> TestResult {
+        let header = FileHeader {
+            big_endian: false,
+            nanosecond: false,
+            version_major: 2,
+            version_minor: 4,
+            thiszone: 0,
+            sigfigs: 0,
+            snaplen: 65_535,
+            linktype: LINKTYPE_ETHERNET,
+        };
+        let frame = frame_from_record(0, 0, &header, u32::MAX, u32::MAX, 0, &[])
+            .map_err(|fault| format!("{fault:?}"))?;
+        assert_eq!(frame.ts_ns, 4_294_971_589_967_295_000);
+        Ok(())
+    }
+
+    #[test]
+    fn frame_nanosecond_timestamp_at_the_u32_maximum_is_the_pcapng_bound() -> TestResult {
+        let header = FileHeader {
+            big_endian: false,
+            nanosecond: true,
+            version_major: 2,
+            version_minor: 4,
+            thiszone: 0,
+            sigfigs: 0,
+            snaplen: 65_535,
+            linktype: LINKTYPE_ETHERNET,
+        };
+        let frame = frame_from_record(0, 0, &header, u32::MAX, u32::MAX, 0, &[])
+            .map_err(|fault| format!("{fault:?}"))?;
+        assert_eq!(frame.ts_ns, 4_294_967_299_294_967_295);
+        Ok(())
     }
 
     #[test]

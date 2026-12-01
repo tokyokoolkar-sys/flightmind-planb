@@ -3,14 +3,19 @@
 pub mod asterix_specs;
 pub mod builtin;
 pub mod ir;
+pub mod overlay;
 
+use crate::codec::value::DecodeCtx;
 use asterix_specs::{parse_spec, SpecError};
 use builtin::{check_sha256, CAT021_JSON, CAT021_SHA256, REF021_JSON, REF021_SHA256, SPEC_REV};
 use ir::{CategorySpec, ExplicitKind, RegisteredSpec, SpecKind, Variation};
+use overlay::LoadedOverlay;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpecRegistry {
     categories: Vec<RegisteredSpec>,
+    /// Overlays loaded by `with_overlay_dir`. Empty for `builtin`.
+    overlays: Vec<LoadedOverlay>,
 }
 
 impl SpecRegistry {
@@ -26,7 +31,18 @@ impl SpecRegistry {
                 re: Some(re),
                 spec_rev: SPEC_REV.to_string(),
             }],
+            overlays: Vec::new(),
         })
+    }
+
+    /// The overlays loaded into this registry, in file name order.
+    pub fn overlays(&self) -> &[LoadedOverlay] {
+        &self.overlays
+    }
+
+    /// The decoding context for this registry. It borrows the overlays.
+    pub fn decode_ctx(&self) -> DecodeCtx<'_> {
+        DecodeCtx::with_overlays(&self.overlays)
     }
 
     /// The loaded spec for `cat`, or `None` when no spec covers that category.

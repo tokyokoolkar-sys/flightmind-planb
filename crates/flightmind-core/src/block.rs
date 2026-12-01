@@ -237,7 +237,7 @@ pub fn decode_block(registry: &SpecRegistry, cat: u8, bytes: &[u8]) -> BlockOutc
         ));
     };
     let body = bytes.get(HEADER_LEN..).unwrap_or(&[]);
-    let ctx = DecodeCtx::none();
+    let ctx = registry.decode_ctx();
     let block_end = to_u32(bytes.len());
     let mut records: Vec<RecordOutcome> = Vec::new();
     let mut start: usize = 0;
@@ -274,7 +274,7 @@ pub fn decode_block(registry: &SpecRegistry, cat: u8, bytes: &[u8]) -> BlockOutc
         let mismatch = if contained {
             None
         } else {
-            roundtrip_fault(spec, &record, input, record_start)
+            roundtrip_fault(spec, &record, input, record_start, &ctx)
         };
         if let Some(fault) = mismatch {
             mark_tail_failed(&mut records);
@@ -338,6 +338,7 @@ fn roundtrip_fault(
     record: &Record,
     input: &[u8],
     offset: u32,
+    ctx: &DecodeCtx<'_>,
 ) -> Option<Fault> {
     let mismatch = |detail: String| Fault {
         code: FaultCode::ErrRoundtripMismatch,
@@ -356,7 +357,7 @@ fn roundtrip_fault(
     };
     let same = if record.has_noncanonical_fspec() {
         matches!(
-            decode_record(spec, &DecodeCtx::none(), &encoded, 0),
+            decode_record(spec, ctx, &encoded, 0),
             Ok((again, _)) if again.items == record.items
         )
     } else {
@@ -775,7 +776,10 @@ mod decode {
         let Ok((record, _)) = decoded else {
             return;
         };
-        assert_eq!(roundtrip_fault(spec, &record, &GOOD_RECORD, 3), None);
+        assert_eq!(
+            roundtrip_fault(spec, &record, &GOOD_RECORD, 3, &DecodeCtx::none()),
+            None
+        );
 
         // Change the last byte (BPS low bits). The record still decodes, but its encoding no
         // longer equals these bytes.
@@ -783,7 +787,7 @@ mod decode {
         if let Some(byte) = changed.get_mut(29) {
             *byte ^= 0x01;
         }
-        let fault = roundtrip_fault(spec, &record, &changed, 3);
+        let fault = roundtrip_fault(spec, &record, &changed, 3, &DecodeCtx::none());
         assert_eq!(
             fault.as_ref().map(|f| f.code),
             Some(FaultCode::ErrRoundtripMismatch),
@@ -813,7 +817,7 @@ mod decode {
         if let Some(byte) = changed.get_mut(29) {
             *byte ^= 0x01;
         }
-        let fault = roundtrip_fault(spec, &record, &changed, 3);
+        let fault = roundtrip_fault(spec, &record, &changed, 3, &DecodeCtx::none());
         let outcome = RecordOutcome {
             status: RecordStatus::Quarantined,
             record,
@@ -878,6 +882,7 @@ mod decode {
                         == Some(&crate::codec::Value::Explicit {
                             raw: vec![0x80, 0x08, 0x54, 0x00, 0x00],
                             decoded: None,
+                            overlay: None,
                         })),
             "{outcome:?}"
         );
