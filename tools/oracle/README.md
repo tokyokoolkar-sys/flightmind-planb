@@ -5,6 +5,7 @@ tools run out of process and are not part of the Rust build.
 
 ## Files
 
+- `compare_croatia.py`: compares FlightMind envelopes with the Croatia decoder (`asterix.exe -P -jh`). See Oracle 2.
 - `compare.py`: matches records by order and compares two things per record:
   - Item presence: the top-level items present in the record (`010`, `040`, ... and `RE` or
     `SP` when present). Sub-items are not compared on their own.
@@ -173,11 +174,139 @@ pcap, so both decoders see the same bytes.
 
 ## Oracle 2: Croatia decoder (step 17c)
 
-Not run. `e:\ataspace\playground\asterix-decoder\install\asterix.exe` exits with
-`0xC0000135` (DLL not found) before it prints anything. The exe is a Cygwin build. It imports
-`cygwin1.dll`, `cygstdc++-6.dll`, `cyggcc_s-seh-1.dll` and `cygexpat-1.dll`, and none of
-these are on this machine. Adding the Git for Windows MinGW `bin` folder to `PATH` did not
-help. No output format was checked, so `compare.py` has no Croatia parser.
+Status: PASS at edition 2.4. `compare_croatia.py` on `croatia500_v24.json` and `sample500-decode.ndjson` (500 records each side) gives 60 compared paths, 21,620 values, 0 unmapped, 0 mismatches, exit 0. Negative controls N1 to N9 each give the expected mismatch and exit 1.
+
+Scope: the 500-record sample only. Item 295 and the top-level item RE do not occur in the sample, so their duplicate definitions are not exercised. Subfields named RE inside items 151, 155, 157 and 160 are compared (see the counts below).
+
+### Decoder
+- Croatia decoder: `asterix.exe`, banner `Asterix 2.8.11 Nov 15 2026` (from `asterix.exe -h`),
+  at `E:\ataspace\playground\asterix-decoder\install\asterix.exe`. It is a Cygwin build and
+  needs `C:\cygwin64\bin` on `PATH`.
+- FlightMind: `flightmind 0.1.0` (`flightmind --version`), `target\release\flightmind.exe`.
+  Repo HEAD is `05e68bf`. Not verified: whether the release binary was built from HEAD. It
+  was not rebuilt for this run.
+
+### Edition 2.4 pin
+The decoder reads its definition list from `config\asterix.ini` by default. That file lists
+`asterix_cat021_2_6.xml`, so the default edition is 2.6. The pin replaces the list with `-d`.
+
+Pin file `E:\ataspace\playground\fm-run\croatia_cat021_2_4.ini`, two lines, BDS first:
+
+```
+config/asterix_bds.xml
+config/asterix_cat021_2_4.xml
+```
+
+Why the BDS line comes first: the 2.4 XML has `<BDS/>` at line 1212, and the decoder checks the BDS
+category while it loads that file. With only the 2.4 line in the pin, the run exits 0 but writes an
+empty JSON. The error file then holds `Missing BDS definition file` and 500 `Record not parsed
+properly` lines (87,259 bytes). The default `config\asterix.ini` also lists `asterix_bds.xml` first.
+
+Decode command, run from the decoder folder (done before this step, with the two-line pin; not re-run here):
+
+```powershell
+$env:PATH = 'C:\cygwin64\bin;' + $env:PATH
+Set-Location E:\ataspace\playground\asterix-decoder\install
+.\asterix.exe -d ../../fm-run/croatia_cat021_2_4.ini -P -jh -f E:\ataspace\playground\fm-run\sample500.pcap > E:\ataspace\playground\fm-run\croatia500_v24.json 2> E:\ataspace\playground\fm-run\croatia500_v24.err
+```
+
+Result: exit 0, `croatia500_v24.err` is 0 bytes, and `croatia500_v24.json` holds 500 CAT021 records.
+
+### Name table (`NAME_MAP` in compare_croatia.py)
+Croatia `item.field` to FlightMind field. `(single value)` means the FlightMind item has one raw value
+and no field name. Names not in the table map to themselves. The table was not changed in 17c.
+
+| Croatia | FlightMind |
+| --- | --- |
+| 008.CDTI_A | CDTIA |
+| 008.not_TCAS | NOTTCAS |
+| 020.ECAT | (single value) |
+| 070.Mode3A | MODE3A |
+| 073.time_reception_position | (single value) |
+| 075.time_reception_velocity | (single value) |
+| 080.TAddr | (single value) |
+| 090.NACp | NACP |
+| 090.NICbaro | NICBARO |
+| 090.NUCp_or_NIC | NUCPNIC |
+| 090.NUCr_or_NACv | NUCRNACV |
+| 130.Lat | LAT |
+| 130.Lon | LON |
+| 132.MAM | (single value) |
+| 140.geometric_height | (single value) |
+| 145.FL | (single value) |
+| 146.Alt | ALT |
+| 146.Source | S |
+| 151.TAS | TAS |
+| 152.MHdg | (single value) |
+| 155.BVR | BVR |
+| 157.GVR | GVR |
+| 160.GS | GS |
+| 160.TA | TA |
+| 170.TId | (single value) |
+
+### Conversion rules
+- Field width: `abs(to - from) + 1` bits, or 1 bit for a `bit` attribute. `encode` missing means
+  unsigned. Other values: `signed`, `hex` (width/4 digits), `octal` (width/3 digits, 0-7),
+  `6bitschar` (width/6 characters).
+- Scale: `BitsUnit@scale`, read as a Decimal. Croatia prints scaled values as decimals, so
+  `q = value / scale`. `q` must be within 0.01 of an integer, else the field is reported as
+  `not a whole LSB`. Unscaled values must be integers, not booleans. Scaled values must be decimals.
+- Raw check: the Croatia value is converted to a raw integer and must equal the FlightMind raw. Signed
+  fields use `r mod 2^bits` and must lie in -2^(bits-1) .. 2^(bits-1)-1. Unsigned fields must lie in
+  0 .. 2^bits-1. For `hex` and `octal` the printed digits are read as an integer. For `6bitschar` the
+  FlightMind raw is written as characters with a copy of `SIXBITCODE` (DataItemBits.cpp lines 31-34), and
+  the two strings must match exactly.
+- Value check (counts toward PASS): for a scaled field whose FlightMind value is a number, the two values
+  must differ by at most 1e-7.
+- Skipped: `FX` and `spare`. Items are compared by presence.
+- Exit codes: 0 pass, 1 mismatch, 2 unmapped fields (a Croatia field whose FlightMind name never
+  appears in the run), 3 config error.
+
+### Duplicate names in the 2.4 XML
+The 2.4 XML defines some names twice inside one item: 33 `(item, name)` pairs in total. Item `295`
+has 23 such names (for example `AOS`, `TAS`, `TID`). Item `RE` has 10 (`M2` is defined three times).
+Loading does not fail on them. The first definition of a name in an item is kept. The script raises
+config error (exit 3) only when a printed Croatia field uses a name that is defined twice in its item,
+with the message `<item>.<name> is printed by croatia but defined twice in its item in <xml>`.
+Neither item 295 nor item RE is printed in the sample, so the run exits 0.
+
+### Per-path counts (`croatia500_v24.json` vs `sample500-decode.ndjson`, cat 21)
+Values compared per path, as printed by the script (a count of records that carry the field).
+
+```
+008.ARV 10, 008.CDTI_A 10, 008.RA 10, 008.SA 10, 008.TC 10, 008.TS 10, 008.not_TCAS 10,
+010.SAC 500, 010.SIC 500, 020.ECAT 358, 040.ARC 500, 040.ATP 500, 040.CL 282, 040.DCR 282,
+040.GBS 282, 040.RAB 500, 040.RC 500, 040.SAA 282, 040.SIM 282, 040.TST 282, 070.Mode3A 347,
+073.time_reception_position 500, 075.time_reception_velocity 500, 080.TAddr 500, 090.GVA 499,
+090.NACp 499, 090.NICbaro 499, 090.NUCp_or_NIC 500, 090.NUCr_or_NACv 500, 090.PIC 499, 090.SDA 499,
+090.SIL 499, 090.SILS 499, 130.Lat 500, 130.Lon 500, 132.MAM 500, 140.geometric_height 464,
+145.FL 459, 146.Alt 348, 146.SAS 348, 146.Source 348, 151.RE 2, 151.TAS 2, 152.MHdg 2, 155.BVR 286,
+155.RE 286, 157.GVR 171, 157.RE 171, 160.GS 465, 160.RE 465, 160.TA 465, 170.TId 473, 200.ICF 481,
+200.LNAV 481, 200.ME 481, 200.PS 481, 200.SS 481, 210.LTT 500, 210.VN 500, 210.VNS 500
+```
+
+Total: 60 paths, 21,620 values. Skipped `FX` and `spare` markers: 2,346. Unmapped: 0.
+Mismatches: 0. Verdict PASS, exit 0.
+
+Full output: `E:\ataspace\playground\fm-run\step2-out.txt`.
+
+### Negative controls N1-N9
+Each control edits a copy in `E:\ataspace\playground\fm-run\neg\`. The originals were not changed.
+Full output of each is in `neg\N<n>.out.txt`. Every control exits 1 with the expected lines only.
+
+| Control | Edit | Mismatch lines printed | Exit |
+| --- | --- | --- | --- |
+| N1 | record 1 `130.Lat` -7.9007363 to -7.9007578 | `record 1: 130.Lat: raw: croatia -7.9007578 encodes 16409014, flightmind raw 16409015` and `record 1: 130.Lat: value: croatia -7.9007578, flightmind -7.900736331939697` | 1 |
+| N2 | record 0 `130.Lat` 3.7360382 to 3.7360384 | `record 0: 130.Lat: value: croatia 3.7360384, flightmind 3.7360382080078125` (raw passes) | 1 |
+| N3 | record 0 `080.TAddr` 76CC67 to 76CC68 | `record 0: 080.TAddr: raw: croatia 76CC68 encodes 7785576, flightmind raw 7785575` | 1 |
+| N4 | record 0 `070.Mode3A` 0123 to 0124 | `record 0: 070.Mode3A: raw: croatia 0124 encodes 84, flightmind raw 83` | 1 |
+| N5 | record 0 `170.TId` 'SIA528  ' to 'SIA529  ' | `record 0: 170.TId: raw: croatia 'SIA529  ', flightmind raw 84183335274528 reads as 'SIA528  '` | 1 |
+| N6 | record 0 `020.ECAT` 5 to 4 | `record 0: 020.ECAT: raw: croatia 4 encodes 4, flightmind raw 5` | 1 |
+| N7 | record 0 `090.NACp` 8 to 9 | `record 0: 090.NACp: raw: croatia 9 encodes 9, flightmind raw 8` | 1 |
+| N8 | FlightMind record 0 `145.FL` raw 1519 to 1520 | `record 0: 145.FL: raw: croatia 379.7500000 encodes 1519, flightmind raw 1520` | 1 |
+| N9 | FlightMind record 0 `146.Source` S entry deleted | `record 0: 146.Source: mapped flightmind leaf missing (146.S)` | 1 |
+
+Every control reported `unmapped croatia fields ...: 0` and `verdict: FAIL`.
 
 ## Results
 
@@ -199,4 +328,5 @@ of `E:\ataspace\playground\fm-run\oracle\*.ast.txt` for `\['RE'\]|\['SP'\]` (Pow
 sub-item form `\['(RE|SP)'` also matched 0. The pattern is valid: it matches all 500 `['010']`
 headers in `sample500.ast.txt`. So `mismatches: 0` says nothing about REF 1.4 or SP decoding.
 
-Oracle 2 (Croatia decoder): not run, see above.
+Oracle 2 (Croatia decoder, `asterix.exe` 2.8.11, edition 2.4 pin): PASS. 60 compared paths, 21,620 values,
+`mismatches: 0`, 0 unmapped, 500 records each side, exit 0. Negative controls N1-N9 each exit 1 with the expected mismatch. See Oracle 2 above.
