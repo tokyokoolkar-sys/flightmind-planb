@@ -1,0 +1,839 @@
+//! Runs the clean pipeline over one recording (ADR-001 plan step 15, delta D2).
+//!
+//! Each frame goes to one place. A frame with an error-severity fault goes to `quarantine.pcap`.
+//! Every other frame goes to `clean.pcap`, including passthrough frames (not UDP, or a link type
+//! that is not sliced). Each output is written as `<name>.partial` and renamed when complete.
+//! `run.json` is renamed last, so its presence marks a finished run.
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::block::{decode_block, split_datagram, BlockOutcome, RecordStatus, SplitItem};
+use crate::envelope::{BlockCtx, Envelope, FrameCtx};
+use crate::fault::{Fault, FaultCode, Severity};
+use crate::frame::{udp_of, FileHeader, Frame, FrameOutcome, FrameReader, UdpDatagram};
+use crate::sink::envelopes::{partial_path_of, push_line, EnvelopeWriter};
+use crate::sink::faults::is_error_envelope;
+use crate::sink::pcap_out::PcapOut;
+use crate::spec::overlay::OverlayError;
+use crate::spec::SpecRegistry;
+
+const CLEAN_NAME: &str = "clean.pcap";
+const QUARANTINE_NAME: &str = "quarantine.pcap";
+const FAULTS_NAME: &str = "faults.jsonl";
+const SUMMARY_NAME: &str = "summary.json";
+const RUN_NAME: &str = "run.json";
+
+/// Read buffer used when hashing files.
+const HASH_BUF_BYTES: usize = 1 << 20;
+
+/// Options for [`run_clean`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CleanOptions {
+    /// Replace existing outputs instead of refusing to run.
+    pub force: bool,
+    /// Directory of `*.overlay.json` files to load on top of the built-in specs.
+    pub overlay_dir: Option<PathBuf>,
+    /// Also write every envelope to this NDJSON file.
+    pub envelopes: Option<PathBuf>,
+}
+
+/// The counters of one run, written as `summary.json` and as the top part of `run.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunSummary {
+    pub frames_in: u64,
+    /// UDP frames with no error-severity fault. Their blocks may be skipped or empty.
+    pub frames_clean_cat021: u64,
+    /// Frames that are not UDP, plus frames with only an info-severity fault.
+    pub frames_passthrough: u64,
+    pub frames_quarantined: u64,
+    pub records_by_status: RecordsByStatus,
+    /// Every fault raised, counted once each. Keys are the serde names, such as `ERR_UDP_TRUNCATED`.
+    pub faults_by_code: BTreeMap<String, u64>,
+    pub spec_rev: String,
+    /// Number of overlay files loaded.
+    pub overlays: u64,
+    pub duration_ms: u64,
+    /// False when the run stopped on a file-level fault.
+    pub complete: bool,
+    pub unframed_tail: Option<Tail>,
+    /// The file-level fault that stopped the run, if any.
+    pub stop_fault: Option<Fault>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordsByStatus {
+    #[serde(rename = "OK")]
+    pub ok: u64,
+    #[serde(rename = "RECOVERED")]
+    pub recovered: u64,
+    #[serde(rename = "QUARANTINED")]
+    pub quarantined: u64,
+}
+
+/// The bytes after the last complete record of an input that stopped early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tail {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    #[error("input {} does not exist", .path.display())]
+    InputMissing { path: PathBuf },
+    #[error("output {} would overwrite the input file", .path.display())]
+    OutputIsInput { path: PathBuf },
+    #[error("output {} already exists (use --force to replace it)", .path.display())]
+    OutputExists { path: PathBuf },
+    #[error("two outputs resolve to the same file: {}", .path.display())]
+    OutputClash { path: PathBuf },
+    /// Boxed so that `PipelineError` stays under clippy's `result_large_err` size limit.
+    #[error(transparent)]
+    Overlay(Box<OverlayError>),
+    #[error("{}: {source}", .path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("consistency check failed: {0}")]
+    Internal(String),
+}
+
+impl PipelineError {
+    /// The process exit code for this error: 2 for a usage or configuration error, 1 otherwise.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            PipelineError::InputMissing { .. }
+            | PipelineError::OutputIsInput { .. }
+            | PipelineError::OutputExists { .. }
+            | PipelineError::OutputClash { .. }
+            | PipelineError::Overlay(_) => 2,
+            PipelineError::Io { .. } | PipelineError::Internal(_) => 1,
+        }
+    }
+}
+
+/// Loads the built-in specs, or the built-in specs plus the overlays in `overlay_dir`.
+pub fn load_registry(overlay_dir: Option<&Path>) -> Result<SpecRegistry, PipelineError> {
+    match overlay_dir {
+        Some(dir) => {
+            SpecRegistry::with_overlay_dir(dir).map_err(|err| PipelineError::Overlay(Box::new(err)))
+        }
+        None => SpecRegistry::builtin()
+            .map_err(|err| PipelineError::Overlay(Box::new(OverlayError::from(err)))),
+    }
+}
+
+/// Runs the clean pipeline on `input`, writing the outputs into `out_dir`.
+///
+/// A run that stops on a file-level fault returns `Ok` with `complete` false. The outputs are
+/// still written, and `run.json` records the stop. Errors before any output is renamed leave
+/// the `.partial` files in place for inspection, and the next run deletes them.
+pub fn run_clean(
+    input: &Path,
+    out_dir: &Path,
+    opts: &CleanOptions,
+) -> Result<RunSummary, PipelineError> {
+    let started = Instant::now();
+    let input_bytes = input_len(input)?;
+    fs::create_dir_all(out_dir).map_err(|err| io_at(out_dir, err))?;
+    let outputs = Outputs::new(out_dir, opts.envelopes.as_deref());
+    let finals = outputs.finals();
+    check_outputs(input, &finals, opts.force)?;
+    let registry = load_registry(opts.overlay_dir.as_deref())?;
+    remove_partials(&finals)?;
+    if opts.force {
+        remove_if_exists(&outputs.run)?;
+    }
+
+    let (header, opened) = open(input)?;
+    let sinks = Sinks::for_clean(&outputs, &header)?;
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks);
+    let stop = pipeline.read(opened)?;
+    let Pipeline { counts, sinks, .. } = pipeline;
+    // The summary is checked before any output is renamed, so a failed check leaves no run.json.
+    let summary = summarize(counts, stop, input_bytes, &registry, started)?;
+    let written = sinks.finish(opts.force)?;
+
+    let mut outputs_record = BTreeMap::new();
+    for (name, path) in &written {
+        outputs_record.insert(name.clone(), sha256_file(path)?);
+    }
+    let summary_bytes = serde_json::to_vec_pretty(&summary).map_err(internal)?;
+    write_atomic(&outputs.summary, &summary_bytes, opts.force)?;
+    outputs_record.insert(SUMMARY_NAME.to_string(), record_of(&summary_bytes));
+
+    let manifest = Manifest {
+        run: &summary,
+        input: sha256_file(input)?,
+        outputs: outputs_record,
+    };
+    let run_bytes = serde_json::to_vec_pretty(&manifest).map_err(internal)?;
+    write_atomic(&outputs.run, &run_bytes, opts.force)?;
+    Ok(summary)
+}
+
+/// Writes every envelope of `input` to the NDJSON file `ndjson`. No other output is written.
+/// Fails with `OutputExists` when `ndjson` already exists.
+pub fn run_decode(input: &Path, ndjson: &Path) -> Result<RunSummary, PipelineError> {
+    let started = Instant::now();
+    let input_bytes = input_len(input)?;
+    let finals = vec![ndjson.to_path_buf()];
+    check_outputs(input, &finals, false)?;
+    let registry = load_registry(None)?;
+    remove_partials(&finals)?;
+
+    let (header, opened) = open(input)?;
+    let sinks = Sinks::for_decode(ndjson)?;
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks);
+    let stop = pipeline.read(opened)?;
+    let Pipeline { counts, sinks, .. } = pipeline;
+    let summary = summarize(counts, stop, input_bytes, &registry, started)?;
+    sinks.finish(false)?;
+    Ok(summary)
+}
+
+/// The final output paths of one run.
+struct Outputs {
+    clean: PathBuf,
+    quarantine: PathBuf,
+    faults: PathBuf,
+    summary: PathBuf,
+    run: PathBuf,
+    envelopes: Option<PathBuf>,
+}
+
+impl Outputs {
+    fn new(out_dir: &Path, envelopes: Option<&Path>) -> Outputs {
+        Outputs {
+            clean: out_dir.join(CLEAN_NAME),
+            quarantine: out_dir.join(QUARANTINE_NAME),
+            faults: out_dir.join(FAULTS_NAME),
+            summary: out_dir.join(SUMMARY_NAME),
+            run: out_dir.join(RUN_NAME),
+            envelopes: envelopes.map(Path::to_path_buf),
+        }
+    }
+
+    fn finals(&self) -> Vec<PathBuf> {
+        let mut paths = vec![
+            self.clean.clone(),
+            self.quarantine.clone(),
+            self.faults.clone(),
+            self.summary.clone(),
+            self.run.clone(),
+        ];
+        paths.extend(self.envelopes.iter().cloned());
+        paths
+    }
+}
+
+/// The counters of one run. Each field is a running total, never a list.
+#[derive(Default)]
+struct Counts {
+    frames_in: u64,
+    clean_cat021: u64,
+    passthrough: u64,
+    quarantined: u64,
+    records: RecordsByStatus,
+    faults: BTreeMap<String, u64>,
+}
+
+/// One output, with the name it is listed under in `run.json`.
+struct Sink<T> {
+    name: String,
+    path: PathBuf,
+    out: T,
+}
+
+impl<T> Sink<T> {
+    fn open(
+        name: String,
+        path: &Path,
+        open: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> Result<Sink<T>, PipelineError> {
+        let out = open(path).map_err(|err| io_at(path, err))?;
+        Ok(Sink {
+            name,
+            path: path.to_path_buf(),
+            out,
+        })
+    }
+}
+
+/// The writers of one run. A decode run has only `envelopes`.
+struct Sinks {
+    clean: Option<Sink<PcapOut>>,
+    quarantine: Option<Sink<PcapOut>>,
+    faults: Option<Sink<EnvelopeWriter>>,
+    envelopes: Option<Sink<EnvelopeWriter>>,
+}
+
+impl Sinks {
+    fn for_clean(outputs: &Outputs, header: &FileHeader) -> Result<Sinks, PipelineError> {
+        let envelopes = match &outputs.envelopes {
+            Some(path) => Some(Sink::open(
+                file_name_of(path),
+                path,
+                EnvelopeWriter::create,
+            )?),
+            None => None,
+        };
+        Ok(Sinks {
+            clean: Some(Sink::open(
+                CLEAN_NAME.to_string(),
+                &outputs.clean,
+                |path| PcapOut::create(path, header),
+            )?),
+            quarantine: Some(Sink::open(
+                QUARANTINE_NAME.to_string(),
+                &outputs.quarantine,
+                |path| PcapOut::create(path, header),
+            )?),
+            faults: Some(Sink::open(
+                FAULTS_NAME.to_string(),
+                &outputs.faults,
+                EnvelopeWriter::create,
+            )?),
+            envelopes,
+        })
+    }
+
+    fn for_decode(ndjson: &Path) -> Result<Sinks, PipelineError> {
+        Ok(Sinks {
+            clean: None,
+            quarantine: None,
+            faults: None,
+            envelopes: Some(Sink::open(
+                file_name_of(ndjson),
+                ndjson,
+                EnvelopeWriter::create,
+            )?),
+        })
+    }
+
+    /// Renames every output to its final name, in the order envelopes, faults, quarantine, clean.
+    /// Returns the name and path of each renamed output. With `force`, an old file is removed first.
+    fn finish(self, force: bool) -> Result<Vec<(String, PathBuf)>, PipelineError> {
+        let mut done = Vec::new();
+        if let Some(sink) = self.envelopes {
+            done.push(commit(sink, force, EnvelopeWriter::finish)?);
+        }
+        if let Some(sink) = self.faults {
+            done.push(commit(sink, force, EnvelopeWriter::finish)?);
+        }
+        if let Some(sink) = self.quarantine {
+            done.push(commit(sink, force, PcapOut::finish)?);
+        }
+        if let Some(sink) = self.clean {
+            done.push(commit(sink, force, PcapOut::finish)?);
+        }
+        Ok(done)
+    }
+}
+
+fn commit<T>(
+    sink: Sink<T>,
+    force: bool,
+    finish: impl FnOnce(T) -> io::Result<()>,
+) -> Result<(String, PathBuf), PipelineError> {
+    let Sink { name, path, out } = sink;
+    if force {
+        remove_if_exists(&path)?;
+    }
+    finish(out).map_err(|err| io_at(&path, err))?;
+    Ok((name, path))
+}
+
+/// A frame's own state while it is processed. Nothing here outlives the frame.
+#[derive(Default)]
+struct FrameState {
+    /// True once any fault of the frame has error severity.
+    error: bool,
+    /// Every envelope of the frame as NDJSON. Filled only when an envelopes file is written.
+    all: Vec<u8>,
+    /// The error-severity envelopes of the frame as NDJSON.
+    errors: Vec<u8>,
+}
+
+/// Reads frames in order and sends each one to its output.
+struct Pipeline<'a> {
+    registry: &'a SpecRegistry,
+    source: Arc<str>,
+    linktype: i32,
+    sinks: Sinks,
+    counts: Counts,
+}
+
+/// What the reader gave for one run: a reader, or the fault that refused the file.
+enum Opened {
+    Reader(FrameReader<'static>),
+    Refused(Fault),
+}
+
+impl<'a> Pipeline<'a> {
+    fn new(registry: &'a SpecRegistry, input: &Path, linktype: i32, sinks: Sinks) -> Self {
+        let name = input.file_name().unwrap_or(input.as_os_str());
+        Pipeline {
+            registry,
+            source: Arc::from(name.to_string_lossy().as_ref()),
+            linktype,
+            sinks,
+            counts: Counts::default(),
+        }
+    }
+
+    /// Processes every frame. Returns the file-level fault that stopped reading, if any.
+    fn read(&mut self, opened: Opened) -> Result<Option<Fault>, PipelineError> {
+        let stop = match opened {
+            Opened::Reader(reader) => {
+                let mut stop = None;
+                for item in reader {
+                    match item {
+                        Ok(frame) => self.frame(&frame)?,
+                        Err(fault) => {
+                            stop = Some(fault);
+                            break;
+                        }
+                    }
+                }
+                stop
+            }
+            Opened::Refused(fault) => Some(fault),
+        };
+        if let Some(fault) = &stop {
+            self.count_code(fault);
+        }
+        Ok(stop)
+    }
+
+    fn frame(&mut self, frame: &Frame) -> Result<(), PipelineError> {
+        bump(&mut self.counts.frames_in);
+        let source = Arc::clone(&self.source);
+        let text: &str = &source;
+        let mut state = FrameState::default();
+        let is_udp = match udp_of(frame, self.linktype) {
+            FrameOutcome::Udp(datagram) => {
+                self.blocks(text, frame, &datagram, &mut state)?;
+                true
+            }
+            FrameOutcome::Passthrough => false,
+            FrameOutcome::Fault(fault) => {
+                self.count(&fault, &mut state);
+                let ctx = FrameCtx {
+                    source_file: text,
+                    frame,
+                };
+                if let Some(envelope) = Envelope::from_frame_fault(&ctx, &fault) {
+                    self.emit(&envelope, &mut state)?;
+                }
+                false
+            }
+        };
+        self.route(frame, state, is_udp)
+    }
+
+    fn blocks(
+        &mut self,
+        source: &str,
+        frame: &Frame,
+        datagram: &UdpDatagram<'_>,
+        state: &mut FrameState,
+    ) -> Result<(), PipelineError> {
+        let payload = datagram.payload;
+        let items = split_datagram(payload, datagram.payload_offset);
+        for (block_index, item) in items.into_iter().enumerate() {
+            let block_index = u32::try_from(block_index).unwrap_or(u32::MAX);
+            match item {
+                SplitItem::Padding { fault, .. } => self.count(&fault, state),
+                SplitItem::Fault { offset, len, fault } => {
+                    self.count(&fault, state);
+                    let ctx = BlockCtx {
+                        frame: FrameCtx {
+                            source_file: source,
+                            frame,
+                        },
+                        udp: datagram,
+                        block_index,
+                        offset,
+                        bytes: span(payload, offset, len),
+                    };
+                    if let Some(envelope) = Envelope::from_block_fault(&ctx, &fault) {
+                        self.emit(&envelope, state)?;
+                    }
+                }
+                SplitItem::Block { offset, cat, bytes } => {
+                    let ctx = BlockCtx {
+                        frame: FrameCtx {
+                            source_file: source,
+                            frame,
+                        },
+                        udp: datagram,
+                        block_index,
+                        offset,
+                        bytes,
+                    };
+                    self.decode(&ctx, cat, state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(
+        &mut self,
+        ctx: &BlockCtx<'_>,
+        cat: u8,
+        state: &mut FrameState,
+    ) -> Result<(), PipelineError> {
+        let registry = self.registry;
+        match decode_block(registry, cat, ctx.bytes) {
+            BlockOutcome::Skipped(fault) => self.count(&fault, state),
+            BlockOutcome::Decoded { records, padding } => {
+                if let Some(fault) = padding {
+                    self.count(&fault, state);
+                }
+                let Some(spec) = registry.get(cat) else {
+                    return Ok(());
+                };
+                for (record_index, outcome) in records.iter().enumerate() {
+                    let record_index = u32::try_from(record_index).unwrap_or(u32::MAX);
+                    let envelope = Envelope::from_record(ctx, spec, record_index, outcome);
+                    self.counts.records.count(outcome.status);
+                    for fault in &envelope.health.faults {
+                        self.count(fault, state);
+                    }
+                    self.emit(&envelope, state)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts one fault in the frame. An error-severity fault marks the frame for quarantine.
+    fn count(&mut self, fault: &Fault, state: &mut FrameState) {
+        self.count_code(fault);
+        if fault.code.severity() == Severity::Error {
+            state.error = true;
+        }
+    }
+
+    fn count_code(&mut self, fault: &Fault) {
+        let entry = self.counts.faults.entry(code_name(fault.code)).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    /// Serialises an envelope into the frame's buffers, for the envelopes and faults files.
+    fn emit(&self, envelope: &Envelope, state: &mut FrameState) -> Result<(), PipelineError> {
+        if self.sinks.envelopes.is_some() {
+            push_line(&mut state.all, envelope).map_err(serialise)?;
+        }
+        if self.sinks.faults.is_some() && is_error_envelope(envelope) {
+            push_line(&mut state.errors, envelope).map_err(serialise)?;
+        }
+        Ok(())
+    }
+
+    fn route(
+        &mut self,
+        frame: &Frame,
+        state: FrameState,
+        is_udp: bool,
+    ) -> Result<(), PipelineError> {
+        if state.error {
+            bump(&mut self.counts.quarantined);
+            write_frame(&mut self.sinks.quarantine, frame)?;
+            write_lines(&mut self.sinks.faults, &state.errors)?;
+        } else {
+            if is_udp {
+                bump(&mut self.counts.clean_cat021);
+            } else {
+                bump(&mut self.counts.passthrough);
+            }
+            write_frame(&mut self.sinks.clean, frame)?;
+        }
+        write_lines(&mut self.sinks.envelopes, &state.all)
+    }
+}
+
+impl RecordsByStatus {
+    fn count(&mut self, status: RecordStatus) {
+        match status {
+            RecordStatus::Ok => bump(&mut self.ok),
+            RecordStatus::Recovered => bump(&mut self.recovered),
+            RecordStatus::Quarantined => bump(&mut self.quarantined),
+        }
+    }
+}
+
+fn summarize(
+    counts: Counts,
+    stop: Option<Fault>,
+    input_bytes: u64,
+    registry: &SpecRegistry,
+    started: Instant,
+) -> Result<RunSummary, PipelineError> {
+    let accounted = counts
+        .clean_cat021
+        .checked_add(counts.passthrough)
+        .and_then(|sum| sum.checked_add(counts.quarantined));
+    if accounted != Some(counts.frames_in) {
+        return Err(PipelineError::Internal(format!(
+            "frames_in {} does not equal clean {} + passthrough {} + quarantined {}",
+            counts.frames_in, counts.clean_cat021, counts.passthrough, counts.quarantined
+        )));
+    }
+    let unframed_tail = match stop.as_ref().and_then(|fault| fault.file_offset) {
+        Some(offset) => {
+            let length = input_bytes.checked_sub(offset).ok_or_else(|| {
+                PipelineError::Internal(format!(
+                    "stop offset {offset} is past the end of the {input_bytes} byte input"
+                ))
+            })?;
+            Some(Tail { offset, length })
+        }
+        None => None,
+    };
+    Ok(RunSummary {
+        frames_in: counts.frames_in,
+        frames_clean_cat021: counts.clean_cat021,
+        frames_passthrough: counts.passthrough,
+        frames_quarantined: counts.quarantined,
+        records_by_status: counts.records,
+        faults_by_code: counts.faults,
+        spec_rev: registry
+            .get(21)
+            .map(|spec| spec.spec_rev.clone())
+            .unwrap_or_default(),
+        overlays: u64::try_from(registry.overlays().len()).unwrap_or(u64::MAX),
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        complete: stop.is_none(),
+        unframed_tail,
+        stop_fault: stop,
+    })
+}
+
+/// The `run.json` document: the summary fields, the input hash, and each output's hash.
+#[derive(Serialize)]
+struct Manifest<'a> {
+    #[serde(flatten)]
+    run: &'a RunSummary,
+    input: FileRecord,
+    outputs: BTreeMap<String, FileRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct FileRecord {
+    bytes: u64,
+    sha256: String,
+}
+
+fn open(input: &Path) -> Result<(FileHeader, Opened), PipelineError> {
+    let file = File::open(input).map_err(|err| io_at(input, err))?;
+    match FrameReader::new(file) {
+        Ok(reader) => Ok((reader.header().clone(), Opened::Reader(reader))),
+        Err(fault) => Ok((fallback_header(), Opened::Refused(fault))),
+    }
+}
+
+/// The header written when the input is refused. No frame is read, so the input's own header is
+/// unknown. This is a classic little-endian nanosecond header with Ethernet link type.
+fn fallback_header() -> FileHeader {
+    FileHeader {
+        big_endian: false,
+        nanosecond: true,
+        version_major: 2,
+        version_minor: 4,
+        thiszone: 0,
+        sigfigs: 0,
+        snaplen: 65_535,
+        linktype: 1,
+    }
+}
+
+fn input_len(input: &Path) -> Result<u64, PipelineError> {
+    match fs::metadata(input) {
+        Ok(meta) => Ok(meta.len()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Err(PipelineError::InputMissing {
+            path: input.to_path_buf(),
+        }),
+        Err(err) => Err(io_at(input, err)),
+    }
+}
+
+/// Refuses outputs that would overwrite the input, that resolve to one file, or that already
+/// exist (unless `force`). The input check runs first and applies even with `force`.
+fn check_outputs(input: &Path, finals: &[PathBuf], force: bool) -> Result<(), PipelineError> {
+    let input_canon = fs::canonicalize(input).map_err(|err| io_at(input, err))?;
+    let mut seen: Vec<PathBuf> = Vec::with_capacity(finals.len());
+    for path in finals {
+        let target = canonical_target(path)?;
+        if target == input_canon {
+            return Err(PipelineError::OutputIsInput { path: path.clone() });
+        }
+        if seen.contains(&target) {
+            return Err(PipelineError::OutputClash { path: path.clone() });
+        }
+        seen.push(target);
+    }
+    if !force {
+        for path in finals {
+            if fs::symlink_metadata(path).is_ok() {
+                return Err(PipelineError::OutputExists { path: path.clone() });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The canonical directory of `path` joined with its file name. The file itself may not exist yet.
+fn canonical_target(path: &Path) -> Result<PathBuf, PipelineError> {
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = path.file_name().ok_or_else(|| {
+        io_at(
+            path,
+            io::Error::new(io::ErrorKind::InvalidInput, "output path has no file name"),
+        )
+    })?;
+    let dir = fs::canonicalize(dir).map_err(|err| io_at(dir, err))?;
+    Ok(dir.join(name))
+}
+
+fn remove_partials(finals: &[PathBuf]) -> Result<(), PipelineError> {
+    for path in finals {
+        remove_if_exists(&partial_path_of(path))?;
+    }
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), PipelineError> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io_at(path, err)),
+    }
+}
+
+/// Writes `bytes` to `<final_path>.partial`, then renames it. With `force`, an old file at
+/// `final_path` is removed first.
+fn write_atomic(final_path: &Path, bytes: &[u8], force: bool) -> Result<(), PipelineError> {
+    let partial = partial_path_of(final_path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&partial)
+        .map_err(|err| io_at(&partial, err))?;
+    file.write_all(bytes).map_err(|err| io_at(&partial, err))?;
+    file.sync_all().map_err(|err| io_at(&partial, err))?;
+    drop(file);
+    if force {
+        remove_if_exists(final_path)?;
+    }
+    fs::rename(&partial, final_path).map_err(|err| io_at(final_path, err))
+}
+
+fn record_of(bytes: &[u8]) -> FileRecord {
+    FileRecord {
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        sha256: hex(&Sha256::digest(bytes)),
+    }
+}
+
+/// Hashes a file by reading it in fixed-size chunks.
+fn sha256_file(path: &Path) -> Result<FileRecord, PipelineError> {
+    let mut file = File::open(path).map_err(|err| io_at(path, err))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; HASH_BUF_BYTES];
+    let mut bytes: u64 = 0;
+    loop {
+        let read = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_at(path, err)),
+        };
+        hasher.update(buf.get(..read).unwrap_or(&[]));
+        bytes = bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+    }
+    Ok(FileRecord {
+        bytes,
+        sha256: hex(&hasher.finalize()),
+    })
+}
+
+fn write_frame(sink: &mut Option<Sink<PcapOut>>, frame: &Frame) -> Result<(), PipelineError> {
+    if let Some(sink) = sink {
+        let result = sink.out.write_frame(frame);
+        result.map_err(|err| io_at(&sink.path, err))?;
+    }
+    Ok(())
+}
+
+fn write_lines(sink: &mut Option<Sink<EnvelopeWriter>>, bytes: &[u8]) -> Result<(), PipelineError> {
+    if let Some(sink) = sink {
+        if !bytes.is_empty() {
+            let result = sink.out.write_bytes(bytes);
+            result.map_err(|err| io_at(&sink.path, err))?;
+        }
+    }
+    Ok(())
+}
+
+/// The part of a UDP payload named by a block fault: `len` bytes from `offset`.
+fn span(payload: &[u8], offset: u32, len: u32) -> &[u8] {
+    let start = usize::try_from(offset).unwrap_or(usize::MAX);
+    let end = usize::try_from(len)
+        .ok()
+        .and_then(|len| start.checked_add(len))
+        .unwrap_or(usize::MAX);
+    payload.get(start..end).unwrap_or(&[])
+}
+
+/// The serde name of a fault code, for example `ERR_UDP_TRUNCATED`.
+fn code_name(code: FaultCode) -> String {
+    match serde_json::to_value(code) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{code:?}"),
+    }
+}
+
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn bump(counter: &mut u64) {
+    *counter = counter.saturating_add(1);
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn io_at(path: &Path, source: io::Error) -> PipelineError {
+    PipelineError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn internal(err: serde_json::Error) -> PipelineError {
+    PipelineError::Internal(format!("serialisation failed: {err}"))
+}
+
+fn serialise(err: serde_json::Error) -> PipelineError {
+    PipelineError::Internal(format!("envelope serialisation failed: {err}"))
+}

@@ -228,6 +228,7 @@ impl<'a> FrameReader<'a> {
                 Ok((used, PcapBlockOwned::LegacyHeader(_))) => (used, Some(Got::Skipped)),
                 Err(PcapError::Incomplete(_)) => (0, None),
                 Err(PcapError::Eof) => (0, Some(Got::End)),
+                Err(PcapError::UnexpectedEof) => return Err(unframed_tail(file_offset)),
                 Err(err) => return Err(read_fault(err, file_offset)),
             };
             self.blocks.consume(used);
@@ -775,6 +776,15 @@ fn record_too_large(file_offset: usize) -> Fault {
     )
 }
 
+/// The input ends inside the record or block that starts at `file_offset`. Reading stops there.
+fn unframed_tail(file_offset: usize) -> Fault {
+    file_fault(
+        FaultCode::ErrUnframedTail,
+        "file ends inside a record; reading stopped".to_string(),
+        file_offset,
+    )
+}
+
 fn read_fault<I>(err: PcapError<I>, file_offset: usize) -> Fault {
     let reason = match err {
         PcapError::BufferTooSmall => return record_too_large(file_offset),
@@ -1267,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_file_cut_inside_record_2_gives_corrupt_at_record_2_header() -> TestResult {
+    fn frame_file_cut_inside_record_2_gives_unframed_tail_at_record_2_header() -> TestResult {
         let mut full = global_header_bytes(0xa1b2_c3d4, 1);
         full.extend_from_slice(&record_bytes(&[0xaa; 10])?);
         full.extend_from_slice(&record_bytes(&[0xbb; 20])?);
@@ -1289,10 +1299,54 @@ mod tests {
         }
         match items.get(1) {
             Some(Err(fault)) => {
-                assert_eq!(fault.code, FaultCode::ErrPcapFileCorrupt);
+                assert_eq!(fault.code, FaultCode::ErrUnframedTail);
                 assert_eq!(fault.file_offset, Some(50));
             }
             other => return Err(format!("expected a fault for record 2: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_file_cut_inside_record_2_header_gives_unframed_tail_at_50() -> TestResult {
+        let mut full = global_header_bytes(0xa1b2_c3d4, 1);
+        full.extend_from_slice(&record_bytes(&[0xaa; 10])?);
+        full.extend_from_slice(&record_bytes(&[0xbb; 20])?);
+        // Keep record 2's header cut after 8 of its 16 bytes.
+        let cut = full.get(..58).ok_or("file shorter than 58 bytes")?.to_vec();
+        let items = items_of(cut)?;
+        match items.as_slice() {
+            [Ok(frame), Err(fault)] => {
+                assert_eq!(frame.file_offset, 24);
+                assert_eq!(fault.code, FaultCode::ErrUnframedTail);
+                assert_eq!(fault.file_offset, Some(50));
+            }
+            other => return Err(format!("expected record 1, then one fault: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frame_pcapng_cut_inside_second_epb_gives_unframed_tail_at_its_block_start() -> TestResult {
+        let be = false;
+        let parts = [
+            shb(be)?,
+            idb(1, 0, &[], be)?,
+            epb(0, 1, &PAYLOAD, 10, be)?,
+            epb(0, 2, &PAYLOAD, 10, be)?,
+        ];
+        let offset: usize = parts.iter().take(3).map(Vec::len).sum();
+        let mut bytes = file(&parts);
+        // Remove the last 4 bytes, which are the trailing length of the second EPB.
+        let whole = bytes.len();
+        bytes.truncate(whole.checked_sub(4).ok_or("file shorter than 4 bytes")?);
+        let items = items_of(bytes)?;
+        match items.as_slice() {
+            [Ok(_), Err(fault)] => {
+                assert_eq!(fault.code, FaultCode::ErrUnframedTail);
+                assert_eq!(fault.file_offset, Some(u64::try_from(offset)?));
+            }
+            other => return Err(format!("expected one frame, then one fault: {other:?}").into()),
         }
         Ok(())
     }

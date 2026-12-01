@@ -43,6 +43,7 @@ pub enum FaultCode {
     ErrRepOverrun,
     ErrRoundtripMismatch,
     ErrUdpTruncated,
+    ErrUnframedTail,
     InfoSkippedCategory,
     InfoSkippedLinktype,
     WarnBlockTailFailed,
@@ -82,7 +83,8 @@ impl FaultCode {
             | FaultCode::ErrRepFxUnterminated
             | FaultCode::ErrRepOverrun
             | FaultCode::ErrRoundtripMismatch
-            | FaultCode::ErrUdpTruncated => Severity::Error,
+            | FaultCode::ErrUdpTruncated
+            | FaultCode::ErrUnframedTail => Severity::Error,
             FaultCode::WarnBlockTailFailed
             | FaultCode::WarnExplicitEmpty
             | FaultCode::WarnNoncanonicalFx
@@ -218,6 +220,16 @@ mod tests {
     }
 
     #[test]
+    fn err_unframed_tail_serialises_to_its_adr_name() -> Result<(), serde_json::Error> {
+        assert_eq!(
+            serde_json::to_string(&FaultCode::ErrUnframedTail)?,
+            "\"ERR_UNFRAMED_TAIL\""
+        );
+        assert_eq!(FaultCode::ErrUnframedTail.severity(), Severity::Error);
+        Ok(())
+    }
+
+    #[test]
     fn every_code_severity_matches_its_prefix() -> Result<(), serde_json::Error> {
         let codes = [
             FaultCode::ErrBlockEmpty,
@@ -245,6 +257,7 @@ mod tests {
             FaultCode::ErrRepOverrun,
             FaultCode::ErrRoundtripMismatch,
             FaultCode::ErrUdpTruncated,
+            FaultCode::ErrUnframedTail,
             FaultCode::InfoSkippedCategory,
             FaultCode::InfoSkippedLinktype,
             FaultCode::WarnBlockTailFailed,

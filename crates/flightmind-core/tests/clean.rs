@@ -1,0 +1,449 @@
+//! End-to-end tests of the clean pipeline (ADR-001 plan step 15, delta D2). Each test writes a
+//! small recording with `PcapOut`, runs `run_clean` or the CLI on it, and checks the outputs.
+use std::error::Error;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
+use std::process::Command;
+
+use etherparse::PacketBuilder;
+use flightmind_core::clean::{run_clean, CleanOptions, PipelineError, RunSummary, Tail};
+use flightmind_core::fault::FaultCode;
+use flightmind_core::frame::{FileHeader, Frame, FrameReader};
+use flightmind_core::sink::pcap_out::PcapOut;
+use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// A 30-byte CAT021 record: FSPEC, I010, I040, I130, I080, I170 and RE (BPS). Hand-worked in
+/// `codec::decode`.
+const GOOD_RECORD: [u8; 30] = [
+    0xC5, 0x11, 0x01, 0x01, 0x81, 0x01, 0x04, // FSPEC
+    0x35, 0x0C, // I010
+    0x0B, 0x8C, // I040
+    0x10, 0x00, 0x00, 0xE0, 0x00, 0x00, // I130
+    0x48, 0x40, 0xD6, // I080
+    0x04, 0x20, 0xC4, 0x14, 0x61, 0xC8, // I170
+    0x04, 0x80, 0x08, 0x54, // RE
+];
+
+const TS: u64 = 1_796_058_000_123_456_789;
+
+/// Size of the 3-frame input cut inside its third record: frame 2's record header starts at 208,
+/// and the cut leaves a 24-byte tail.
+const TRUNCATED_BYTES: u64 = 232;
+
+/// One CAT021 block: CAT, a 16-bit LEN that counts the header, then the records.
+fn block_of(records: &[&[u8]]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let body: Vec<u8> = records
+        .iter()
+        .flat_map(|record| record.iter().copied())
+        .collect();
+    let len = u16::try_from(body.len() + 3)?;
+    let mut bytes = vec![21];
+    bytes.extend_from_slice(&len.to_be_bytes());
+    bytes.extend(body);
+    Ok(bytes)
+}
+
+/// An Ethernet / IPv4 / UDP frame to port 21 carrying `payload`.
+fn udp_frame(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let builder = PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12])
+        .ipv4([192, 168, 1, 1], [192, 168, 1, 2], 20)
+        .udp(21, 1234);
+    let mut bytes = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut bytes, payload)?;
+    Ok(bytes)
+}
+
+/// An Ethernet / IPv4 / TCP frame carrying `payload`. The pipeline passes it through.
+fn tcp_frame(payload: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let builder = PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12])
+        .ipv4([192, 168, 1, 1], [192, 168, 1, 2], 20)
+        .tcp(21, 1234, 0, 4096);
+    let mut bytes = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut bytes, payload)?;
+    Ok(bytes)
+}
+
+fn frame_of(index: u64, data: Vec<u8>, ts_ns: u64) -> Result<Frame, Box<dyn Error>> {
+    Ok(Frame {
+        index,
+        file_offset: 0,
+        ts_ns,
+        linktype: 1,
+        origlen: u32::try_from(data.len())?,
+        data,
+    })
+}
+
+fn header() -> FileHeader {
+    FileHeader {
+        big_endian: false,
+        nanosecond: true,
+        version_major: 2,
+        version_minor: 4,
+        thiszone: 0,
+        sigfigs: 0,
+        snaplen: 65_535,
+        linktype: 1,
+    }
+}
+
+/// Frame 0: one clean CAT021 block. Frame 1: the same block, then a 2-byte block header that
+/// cannot be read (ERR_BLOCK_HEADER_TRUNCATED). Frame 2: TCP, which passes through.
+fn three_frames() -> Result<Vec<Frame>, Box<dyn Error>> {
+    let clean = block_of(&[GOOD_RECORD.as_slice()])?;
+    let mut broken = block_of(&[GOOD_RECORD.as_slice()])?;
+    broken.extend_from_slice(&[0x15, 0x01]);
+    Ok(vec![
+        frame_of(0, udp_frame(&clean)?, TS)?,
+        frame_of(1, udp_frame(&broken)?, TS + 1_000_000)?,
+        frame_of(2, tcp_frame(&[0xAA; 10])?, TS + 2_000_000)?,
+    ])
+}
+
+/// Writes the 3-frame recording to `path`, whose parent directory must exist.
+fn write_three_frames(path: &Path) -> Result<(), Box<dyn Error>> {
+    let mut out = PcapOut::create(path, &header())?;
+    for frame in three_frames()? {
+        out.write_frame(&frame)?;
+    }
+    out.finish()?;
+    Ok(())
+}
+
+/// The 3-frame recording cut to `TRUNCATED_BYTES`.
+fn write_truncated(path: &Path) -> Result<(), Box<dyn Error>> {
+    write_three_frames(path)?;
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_len(TRUNCATED_BYTES)?;
+    Ok(())
+}
+
+fn read_frames(path: &Path) -> Result<Vec<Frame>, Box<dyn Error>> {
+    let reader = FrameReader::new(File::open(path)?).map_err(|fault| format!("{fault:?}"))?;
+    let frames = reader
+        .collect::<Result<Vec<Frame>, _>>()
+        .map_err(|fault| format!("{fault:?}"))?;
+    Ok(frames)
+}
+
+fn sha256_hex(path: &Path) -> Result<String, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    let digest = Sha256::digest(&bytes);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn partial_files(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".partial") {
+            found.push(name);
+        }
+    }
+    Ok(found)
+}
+
+/// A scratch directory under the system temp dir, removed on creation and again on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Scratch {
+        let path = std::env::temp_dir().join(format!("fm-clean-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Scratch(path)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Writes the 3-frame input into a fresh scratch directory and returns (scratch, input path).
+fn three_frame_input(name: &str) -> Result<(Scratch, PathBuf), Box<dyn Error>> {
+    let scratch = Scratch::new(name);
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    write_three_frames(&input)?;
+    Ok((scratch, input))
+}
+
+#[test]
+fn clean_three_frames_counts_and_partition() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_three_frames_counts_and_partition")?;
+    let out = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert_eq!(summary.frames_in, 3);
+    assert_eq!(summary.frames_clean_cat021, 1);
+    assert_eq!(summary.frames_passthrough, 1);
+    assert_eq!(summary.frames_quarantined, 1);
+    assert_eq!(summary.records_by_status.ok, 2);
+    assert_eq!(summary.records_by_status.recovered, 0);
+    assert_eq!(summary.records_by_status.quarantined, 0);
+    assert_eq!(
+        summary.faults_by_code.get("ERR_BLOCK_HEADER_TRUNCATED"),
+        Some(&1)
+    );
+    let error_codes: Vec<&str> = summary
+        .faults_by_code
+        .keys()
+        .filter(|key| key.starts_with("ERR_"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(error_codes, ["ERR_BLOCK_HEADER_TRUNCATED"]);
+
+    let faults = fs::read_to_string(out.join("faults.jsonl"))?;
+    assert_eq!(faults.lines().count(), 1);
+
+    let clean = read_frames(&out.join("clean.pcap"))?;
+    let quarantine = read_frames(&out.join("quarantine.pcap"))?;
+    let expected = three_frames()?;
+    let [frame0, frame1, frame2] = expected.as_slice() else {
+        return Err("three_frames did not return 3 frames".into());
+    };
+    let clean_data: Vec<&Vec<u8>> = clean.iter().map(|frame| &frame.data).collect();
+    assert_eq!(clean_data, [&frame0.data, &frame2.data]);
+    let quarantine_data: Vec<&Vec<u8>> = quarantine.iter().map(|frame| &frame.data).collect();
+    assert_eq!(quarantine_data, [&frame1.data]);
+
+    let input_len = fs::metadata(&input)?.len();
+    let clean_len = fs::metadata(out.join("clean.pcap"))?.len();
+    let quarantine_len = fs::metadata(out.join("quarantine.pcap"))?.len();
+    assert_eq!(clean_len + quarantine_len, input_len + 24);
+    Ok(())
+}
+
+#[test]
+fn clean_complete_run_writes_run_json_last_and_leaves_no_partial_files() -> TestResult {
+    let (scratch, input) =
+        three_frame_input("clean_complete_run_writes_run_json_last_and_leaves_no_partial_files")?;
+    let out = scratch.0.join("out");
+    run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert!(partial_files(&out)?.is_empty());
+    let run: Json = serde_json::from_slice(&fs::read(out.join("run.json"))?)?;
+    assert_eq!(run.get("complete"), Some(&Json::Bool(true)));
+    assert_eq!(run.get("unframed_tail"), Some(&Json::Null));
+    assert_eq!(run.get("stop_fault"), Some(&Json::Null));
+
+    let outputs = run
+        .get("outputs")
+        .ok_or("run.json has no outputs")?
+        .as_object()
+        .ok_or("outputs is not an object")?;
+    let names = [
+        "clean.pcap",
+        "quarantine.pcap",
+        "faults.jsonl",
+        "summary.json",
+    ];
+    assert_eq!(outputs.len(), names.len());
+    for name in names {
+        let recorded = outputs
+            .get(name)
+            .and_then(|entry| entry.get("sha256"))
+            .and_then(Json::as_str)
+            .ok_or("missing sha256")?;
+        assert_eq!(recorded, sha256_hex(&out.join(name))?, "hash of {name}");
+    }
+
+    let run_mtime = fs::metadata(out.join("run.json"))?.modified()?;
+    for name in names {
+        let mtime = fs::metadata(out.join(name))?.modified()?;
+        assert!(run_mtime >= mtime, "run.json is older than {name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn clean_refuses_existing_output_without_force() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_refuses_existing_output_without_force")?;
+    let out = scratch.0.join("out");
+    run_clean(&input, &out, &CleanOptions::default())?;
+    let names = [
+        "clean.pcap",
+        "quarantine.pcap",
+        "faults.jsonl",
+        "summary.json",
+        "run.json",
+    ];
+    let before: Vec<String> = names
+        .iter()
+        .map(|name| sha256_hex(&out.join(name)))
+        .collect::<Result<_, _>>()?;
+
+    let second = run_clean(&input, &out, &CleanOptions::default());
+
+    assert!(matches!(second, Err(PipelineError::OutputExists { .. })));
+    let after: Vec<String> = names
+        .iter()
+        .map(|name| sha256_hex(&out.join(name)))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(before, after);
+    Ok(())
+}
+
+#[test]
+fn clean_force_replaces_existing_output() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_force_replaces_existing_output")?;
+    let out = scratch.0.join("out");
+    run_clean(&input, &out, &CleanOptions::default())?;
+    let clean_hash = sha256_hex(&out.join("clean.pcap"))?;
+    // Damage two outputs so the forced run has something to replace.
+    fs::write(out.join("run.json"), b"not json")?;
+    fs::write(out.join("clean.pcap"), b"junk")?;
+
+    let forced = CleanOptions {
+        force: true,
+        ..CleanOptions::default()
+    };
+    let summary: RunSummary = run_clean(&input, &out, &forced)?;
+
+    assert_eq!(summary.frames_in, 3);
+    let run: Json = serde_json::from_slice(&fs::read(out.join("run.json"))?)?;
+    assert_eq!(run.get("complete"), Some(&Json::Bool(true)));
+    assert_eq!(sha256_hex(&out.join("clean.pcap"))?, clean_hash);
+    assert!(partial_files(&out)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn clean_refuses_output_equal_to_input() -> TestResult {
+    let scratch = Scratch::new("clean_refuses_output_equal_to_input");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("clean.pcap");
+    write_three_frames(&input)?;
+    let input_hash = sha256_hex(&input)?;
+
+    let plain = run_clean(&input, &scratch.0, &CleanOptions::default());
+    let forced = run_clean(
+        &input,
+        &scratch.0,
+        &CleanOptions {
+            force: true,
+            ..CleanOptions::default()
+        },
+    );
+
+    assert!(matches!(plain, Err(PipelineError::OutputIsInput { .. })));
+    assert!(matches!(forced, Err(PipelineError::OutputIsInput { .. })));
+    assert_eq!(sha256_hex(&input)?, input_hash);
+    assert!(partial_files(&scratch.0)?.is_empty());
+    assert!(!scratch.0.join("run.json").exists());
+    Ok(())
+}
+
+#[test]
+fn clean_refuses_missing_input() -> TestResult {
+    let scratch = Scratch::new("clean_refuses_missing_input");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("absent.pcap");
+
+    let result = run_clean(&input, &scratch.0.join("out"), &CleanOptions::default());
+
+    assert!(matches!(result, Err(PipelineError::InputMissing { .. })));
+    Ok(())
+}
+
+#[test]
+fn clean_leftover_partial_files_are_replaced() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_leftover_partial_files_are_replaced")?;
+    let out = scratch.0.join("out");
+    fs::create_dir_all(&out)?;
+    fs::write(out.join("clean.pcap.partial"), b"junk!")?;
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert_eq!(summary.frames_in, 3);
+    assert_eq!(summary.frames_clean_cat021, 1);
+    assert_eq!(summary.frames_passthrough, 1);
+    assert_eq!(summary.frames_quarantined, 1);
+    assert_eq!(summary.records_by_status.ok, 2);
+    assert_eq!(read_frames(&out.join("clean.pcap"))?.len(), 2);
+    assert_eq!(read_frames(&out.join("quarantine.pcap"))?.len(), 1);
+    assert!(partial_files(&out)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn clean_truncated_tail_gives_complete_false_and_unframed_tail() -> TestResult {
+    let scratch = Scratch::new("clean_truncated_tail_gives_complete_false_and_unframed_tail");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("truncated.pcap");
+    write_truncated(&input)?;
+    let out = scratch.0.join("out");
+
+    let summary = run_clean(&input, &out, &CleanOptions::default())?;
+
+    assert!(!summary.complete);
+    assert_eq!(
+        summary.unframed_tail,
+        Some(Tail {
+            offset: 208,
+            length: 24
+        })
+    );
+    let stop = summary.stop_fault.as_ref().ok_or("no stop_fault")?;
+    assert_eq!(stop.code, FaultCode::ErrUnframedTail);
+    assert_eq!(stop.file_offset, Some(208));
+    assert_eq!(summary.frames_in, 2);
+    assert!(partial_files(&out)?.is_empty());
+    let run: Json = serde_json::from_slice(&fs::read(out.join("run.json"))?)?;
+    assert_eq!(run.get("complete"), Some(&Json::Bool(false)));
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn clean_cli_second_run_exits_2() -> TestResult {
+    let (scratch, input) = three_frame_input("clean_cli_second_run_exits_2")?;
+    let out = scratch.0.join("out");
+    let bin = env!("CARGO_BIN_EXE_flightmind");
+
+    let first = Command::new(bin)
+        .arg("clean")
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .output()?;
+    let second = Command::new(bin)
+        .arg("clean")
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .output()?;
+
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(second.status.code(), Some(2));
+    assert!(!second.stderr.is_empty());
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn clean_cli_truncated_tail_exits_3() -> TestResult {
+    let scratch = Scratch::new("clean_cli_truncated_tail_exits_3");
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("truncated.pcap");
+    write_truncated(&input)?;
+    let out = scratch.0.join("out");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_flightmind"))
+        .arg("clean")
+        .arg(&input)
+        .arg("--out")
+        .arg(&out)
+        .output()?;
+
+    assert_eq!(run.status.code(), Some(3));
+    Ok(())
+}

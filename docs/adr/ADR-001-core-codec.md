@@ -221,7 +221,8 @@ The explicit rows use L, the item's length octet. The length octet counts itself
 **File-level faults:**
 - An unreadable header gives `ERR_PCAP_FILE_CORRUPT`.
 - A record larger than the reader buffer (1 MiB) gives `ERR_PCAP_RECORD_TOO_LARGE`.
-- In both cases the run stops reading, flushes, renames its outputs and exits with code 3. Classic pcap has no sync marker, so there is no reliable next packet to resume from.
+- The input ending inside a record or block after the file header gives ERR_UNFRAMED_TAIL.
+- In all three cases the run stops reading, flushes, renames its outputs and exits with code 3. Classic pcap has no sync marker, so there is no reliable next packet to resume from.
 
 ### Fault classes for the acceptance gate
 

@@ -11,6 +11,7 @@
 
 pub mod bits;
 pub mod block;
+pub mod clean;
 pub mod codec;
 pub mod envelope;
 pub mod fault;

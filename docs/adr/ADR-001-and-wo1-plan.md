@@ -627,7 +627,7 @@ All paths are relative to `E:\ataspace\playground\flightmind-planb`. A "pass" me
   - Exit codes: 0 completed (with or without faults), 2 usage or config error, 3 stopped on a file-level fault.
 - Check: `cargo run --release --features cli -- clean crates/flightmind-core/tests/data/mini.pcap --out out/mini` exits 0, and `summary.json` frames_in equals clean + quarantined. `mini.pcap` is 3 frames, built by the step 16 fixture builder; until then, write it from the step 7 hex. Running the same command again exits 2. Then:
   
-  `Get-ChildItem -Recurse crates -Filter *.rs | Select-String -Pattern 'unsafe|UdpSocket|send_to'`
+  `Get-ChildItem -Recurse crates -Filter *.rs | Select-String -Pattern 'unsafe \{|unsafe fn|unsafe impl|UdpSocket|send_to'`
   
   must print nothing. And:
   

@@ -15,6 +15,8 @@ File: `src/fault.rs`.
 - Update tests: the code list in `every_code_severity_matches_its_prefix` gets the 2 codes; the round-trip and schema-keys tests set `file_offset: Some(1_000_000)` and add `"file_offset"` to the expected keys; `bare_fault` sets `file_offset: None`.
 - Check: `cargo test -p flightmind-core --lib fault` shows 7 passed (the count may change with the 2 new codes; report it). Clippy `-D warnings` exits 0.
 
+- Later addition: ErrUnframedTail after ErrUdpTruncated, severity Error.
+
 ## ADR text changes (apply to docs/adr/ADR-001-core-codec.md)
 
 - **A.** Under "Decoded value (internal type)", append: "Exact types: see plan step 7 (addendum 3)."
@@ -27,7 +29,7 @@ File: `src/fault.rs`.
   - Below the table: rows are evaluated top to bottom, first match wins. If every remaining byte is `0x00` (a run of any length >= 1), the rest is padding: `Padding` with `WARN_TRAILING_PADDING`, action NONE, frame stays clean. This row is checked before the `P - o < 3` row, so one or two zero bytes are padding, not `ERR_BLOCK_HEADER_TRUNCATED`. Every split fault has action `QUARANTINED_BLOCK`.
 - **C.** In `$defs/fault`, add after `frame_offset`: `"file_offset": { "type": ["integer", "null"], "minimum": 0 }`. `file_offset` is the byte position in the input file of the record header (classic) or block (pcapng) at fault. Set on file-level and frame-level faults.
 - **D.** In "Output partition": a frame goes to quarantine iff it has a fault of severity Error. Info faults on a frame (`INFO_SKIPPED_LINKTYPE`) leave it in `clean.pcap` and are counted in `summary.json`.
-- **E.** In "File-level faults": magic `0xa1b2cd34`, an empty file, a pcapng packet whose interface id has no IDB, an obsolete pcapng Packet Block (type 2), and a timestamp that does not fit classic pcap (seconds > u32::MAX or < 0) are `ERR_PCAP_FILE_CORRUPT`.
+- **E.** In "File-level faults": magic `0xa1b2cd34`, an empty file, a pcapng packet whose interface id has no IDB, an obsolete pcapng Packet Block (type 2), and a timestamp that does not fit classic pcap (seconds > u32::MAX or < 0) are `ERR_PCAP_FILE_CORRUPT`. The input ending inside a record or block after the file header was read is `ERR_UNFRAMED_TAIL` (error), not `ERR_PCAP_FILE_CORRUPT`.
 - **F.** Fault table: F1 becomes "the frame is cut short of its IPv4 total length (snaplen), or only the UDP length is too large". F2 adds "(stray bytes non-zero)". Add:
   - F15: IPv4 header with IHL = 4, in a 10-byte Ethernet frame: `ERR_FRAME_MALFORMED`; next frame identical.
   - F16: pcapng with two interfaces (Ethernet, raw IP), a packet on the second: `ERR_LINKTYPE_MIXED`, quarantined; packets on the first stay OK.
@@ -175,7 +177,7 @@ Tests: update the 5 existing frame tests to `udp_of(&frame, 1)`; the round-trip 
 - ARP: Passthrough;
 - payload_offset 42 plain, 46 with VLAN;
 - a modified-magic file: `ERR_PCAP_FILE_CORRUPT` with `file_offset == Some(0)`;
-- a file cut inside record 2: record 1, then `Err(ERR_PCAP_FILE_CORRUPT)` with file_offset at record 2's header, then None.
+- a file cut inside record 2 (once inside its data, once inside its 16-byte header): record 1, then `Err(ERR_UNFRAMED_TAIL)` with file_offset at record 2's header, then None.
 
 ## Step 11b: pcapng reading
 
@@ -223,6 +225,7 @@ Tests (pcapng bytes built by a test helper with an endianness flag):
 - Unknown type 2: corrupt;
 - seconds > u32::MAX: corrupt;
 - pcapng → PcapOut → classic re-read gives the same data, ts_ns, origlen and linktype.
+- a file cut inside the second EPB: one frame, then Err(ERR_UNFRAMED_TAIL) at that block's start, then None.
 
 ## Quality bar (steps 5b, 7, 9, 11a, 11b)
 
