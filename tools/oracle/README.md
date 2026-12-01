@@ -183,8 +183,9 @@ Scope: the 500-record sample only. Item 295 and the top-level item RE do not occ
   at `E:\ataspace\playground\asterix-decoder\install\asterix.exe`. It is a Cygwin build and
   needs `C:\cygwin64\bin` on `PATH`.
 - FlightMind: `flightmind 0.1.0` (`flightmind --version`), `target\release\flightmind.exe`.
-  Repo HEAD is `05e68bf`. Not verified: whether the release binary was built from HEAD. It
-  was not rebuilt for this run.
+  The compare in the reported run was made at repo HEAD `054397b`. The release binary commit is unknown:
+  `E:\ataspace\playground\fm-run\rerun-3-build.log` shows a `cargo build --release` compile but names no commit.
+  This compare run did not rebuild the binary.
 
 ### Edition 2.4 pin
 The decoder reads its definition list from `config\asterix.ini` by default. That file lists
@@ -289,11 +290,11 @@ Values compared per path, as printed by the script (a count of records that carr
 Total: 60 paths, 21,620 values. Skipped `FX` and `spare` markers: 2,346. Unmapped: 0.
 Mismatches: 0. Verdict PASS, exit 0.
 
-Full output: `E:\ataspace\playground\fm-run\step2-out.txt`.
+Full output (HEAD run): `E:\ataspace\playground\fm-run\head-compare.out.txt`.
 
 ### Negative controls N1-N9
 Each control edits a copy in `E:\ataspace\playground\fm-run\neg\`. The originals were not changed.
-Full output of each is in `neg\N<n>.out.txt`. Every control exits 1 with the expected lines only.
+Full output of each is in `neg\N<n>.out.txt`. Every control exits 1. N1 and N5 print two mismatch lines each, the others print one. N1 and N5 each print a raw line and a value line because the edited field fails both checks: N1 is a scaled `130.Lat` (the value check compares the decoded number) and N5 is a 6-bit string `170.TId` (the value check compares the text). N2 changes only the decoded value, so only the value line fails.
 
 | Control | Edit | Mismatch lines printed | Exit |
 | --- | --- | --- | --- |
@@ -301,7 +302,7 @@ Full output of each is in `neg\N<n>.out.txt`. Every control exits 1 with the exp
 | N2 | record 0 `130.Lat` 3.7360382 to 3.7360384 | `record 0: 130.Lat: value: croatia 3.7360384, flightmind 3.7360382080078125` (raw passes) | 1 |
 | N3 | record 0 `080.TAddr` 76CC67 to 76CC68 | `record 0: 080.TAddr: raw: croatia 76CC68 encodes 7785576, flightmind raw 7785575` | 1 |
 | N4 | record 0 `070.Mode3A` 0123 to 0124 | `record 0: 070.Mode3A: raw: croatia 0124 encodes 84, flightmind raw 83` | 1 |
-| N5 | record 0 `170.TId` 'SIA528  ' to 'SIA529  ' | `record 0: 170.TId: raw: croatia 'SIA529  ', flightmind raw 84183335274528 reads as 'SIA528  '` | 1 |
+| N5 | record 0 `170.TId` 'SIA528  ' to 'SIA529  ' | `record 0: 170.TId: raw: croatia 'SIA529  ', flightmind raw 84183335274528 reads as 'SIA528  '` and `record 0: 170.TId: value: croatia 'SIA529  ', flightmind 'SIA528  '` (mismatches: 2) | 1 |
 | N6 | record 0 `020.ECAT` 5 to 4 | `record 0: 020.ECAT: raw: croatia 4 encodes 4, flightmind raw 5` | 1 |
 | N7 | record 0 `090.NACp` 8 to 9 | `record 0: 090.NACp: raw: croatia 9 encodes 9, flightmind raw 8` | 1 |
 | N8 | FlightMind record 0 `145.FL` raw 1519 to 1520 | `record 0: 145.FL: raw: croatia 379.7500000 encodes 1519, flightmind raw 1520` | 1 |
