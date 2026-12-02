@@ -834,3 +834,181 @@ fn extract_exit(input: &Path, out: &Path, extra: &[&str]) -> Result<Option<i32>,
         .output()?;
     Ok(run.status.code())
 }
+
+/// Size of a classic pcap global header.
+const GLOBAL_HEADER_BYTES: usize = 24;
+
+/// Size of a classic pcap record header.
+const RECORD_HEADER_BYTES: usize = 16;
+
+/// The bytes of a classic pcap holding only the records of `path` whose timestamp is in
+/// `first_ts..=last_ts`: the global header of `path`, then each kept record (header and data) as it
+/// is in `path`. Frames are picked by timestamp because the reader numbers the frames of an output
+/// file from 0, not by their index in the input.
+fn records_in_ts(path: &Path, first_ts: u64, last_ts: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+    let bytes = fs::read(path)?;
+    let mut kept = bytes
+        .get(..GLOBAL_HEADER_BYTES)
+        .ok_or("file is shorter than a global header")?
+        .to_vec();
+    for frame in read_frames(path)? {
+        if !(first_ts..=last_ts).contains(&frame.ts_ns) {
+            continue;
+        }
+        let start = usize::try_from(frame.file_offset)?;
+        let end = start + RECORD_HEADER_BYTES + frame.data.len();
+        kept.extend_from_slice(
+            bytes
+                .get(start..end)
+                .ok_or("record runs past the end of the file")?,
+        );
+    }
+    Ok(kept)
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[test]
+fn extract_pcaps_equal_whole_file_records_byte_for_byte() -> TestResult {
+    let (scratch, input) = input_of(
+        "extract_pcaps_equal_whole_file_records_byte_for_byte",
+        &five_frames()?,
+    )?;
+    let whole_dir = scratch.0.join("whole");
+    run_clean(&input, &whole_dir, &CleanOptions::default())?;
+    // (first, last, records in clean.pcap, records in quarantine.pcap). Frames 1 and 3 are broken.
+    let cases: [(u64, Option<u64>, usize, usize); 4] = [
+        (0, Some(0), 1, 0),
+        (1, Some(3), 1, 2),
+        (2, None, 2, 1),
+        (4, Some(4), 1, 0),
+    ];
+    for (first, last, clean_records, quarantine_records) in cases {
+        let out = scratch.0.join(format!("extract-{first}"));
+        run_extract(
+            &input,
+            &out,
+            &CleanOptions::default(),
+            FrameRange { first, last },
+        )?;
+        let first_ts = TS + first * 1_000_000;
+        let last_ts = last.map_or(u64::MAX, |last| TS + last * 1_000_000);
+        for (name, records) in [
+            ("clean.pcap", clean_records),
+            ("quarantine.pcap", quarantine_records),
+        ] {
+            let expected = records_in_ts(&whole_dir.join(name), first_ts, last_ts)?;
+            assert_eq!(
+                read_frames(&out.join(name))?.len(),
+                records,
+                "{name} of region {first}..{last:?}"
+            );
+            assert_eq!(
+                fs::read(out.join(name))?,
+                expected,
+                "{name} of region {first}..{last:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn extract_run_json_has_region_hash_and_no_input() -> TestResult {
+    let (scratch, input) = input_of(
+        "extract_run_json_has_region_hash_and_no_input",
+        &three_frames()?,
+    )?;
+    let input_bytes = fs::read(&input)?;
+    let input_len = u64::try_from(input_bytes.len())?;
+    let whole_dir = scratch.0.join("whole");
+    run_clean(&input, &whole_dir, &CleanOptions::default())?;
+    let whole_run: Json = serde_json::from_slice(&fs::read(whole_dir.join("run.json"))?)?;
+    assert!(
+        whole_run.get("region").is_none(),
+        "clean run.json has a region"
+    );
+    assert_eq!(
+        whole_run.pointer("/input/sha256").and_then(Json::as_str),
+        Some(sha256_of(&input_bytes).as_str())
+    );
+
+    // (first, last, start_offset, end_offset, ended_at)
+    let cases: [(u64, Option<u64>, u64, u64, &str); 2] = [
+        (1, Some(1), FRAME1_OFFSET, FRAME2_OFFSET, "last_frame"),
+        (2, None, FRAME2_OFFSET, input_len, "eof"),
+    ];
+    for (first, last, start, end, ended_at) in cases {
+        let out = scratch.0.join(format!("extract-{first}"));
+        run_extract(
+            &input,
+            &out,
+            &CleanOptions::default(),
+            FrameRange { first, last },
+        )?;
+        let run: Json = serde_json::from_slice(&fs::read(out.join("run.json"))?)?;
+        assert!(
+            run.get("input").is_none(),
+            "extract run.json has an input key"
+        );
+        let region = run.get("region").ok_or("extract run.json has no region")?;
+        let span = input_bytes
+            .get(usize::try_from(start)?..usize::try_from(end)?)
+            .ok_or("region runs past the input")?;
+        assert_eq!(
+            region.get("sha256").and_then(Json::as_str),
+            Some(sha256_of(span).as_str())
+        );
+        assert_eq!(
+            region.get("start_offset").and_then(Json::as_u64),
+            Some(start)
+        );
+        assert_eq!(region.get("end_offset").and_then(Json::as_u64), Some(end));
+        assert_eq!(
+            region.get("input_bytes").and_then(Json::as_u64),
+            Some(input_len)
+        );
+        assert_eq!(
+            region.get("ended_at").and_then(Json::as_str),
+            Some(ended_at)
+        );
+        assert_eq!(
+            region.get("first_frame_requested").and_then(Json::as_u64),
+            Some(first)
+        );
+        assert_eq!(
+            region.get("last_frame_requested").and_then(Json::as_u64),
+            last
+        );
+        let first_ts = (TS + first * 1_000_000).to_string();
+        assert_eq!(
+            region.get("first_ts_ns").and_then(Json::as_str),
+            Some(first_ts.as_str())
+        );
+        let outputs = run
+            .get("outputs")
+            .and_then(Json::as_object)
+            .ok_or("run.json has no outputs")?;
+        let names = [
+            "clean.pcap",
+            "quarantine.pcap",
+            "faults.jsonl",
+            "summary.json",
+        ];
+        assert_eq!(outputs.len(), names.len());
+        for name in names {
+            let recorded = outputs
+                .get(name)
+                .and_then(|entry| entry.get("sha256"))
+                .and_then(Json::as_str)
+                .ok_or("missing sha256")?;
+            assert_eq!(recorded, sha256_hex(&out.join(name))?, "hash of {name}");
+        }
+    }
+    Ok(())
+}

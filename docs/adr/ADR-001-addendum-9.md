@@ -29,5 +29,5 @@ Source: Opus-Architect design (2026-12-02), approved by Kool with the recommende
 - `raw_ref` in Plan B. It is not in the planb provenance schema today.
 
 ## Open
-- Not yet verified: that the tests fail on broken code (no mutation run).
+- Mutation check done: four temporary breaks in clean.rs each make at least one extract test fail (m1 by 8 tests, m2 by 5, m3 and m4 by 1 each). Log: fm-run\extract-mutation\results.md (not in the repo).
 - Not yet verified: extract on UDP or CAT021 frames at the boundaries of a file with faults in the region, beyond what `tests/extract.rs` covers.
