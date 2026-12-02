@@ -61,6 +61,10 @@ Licence files in the crate sources: libduckdb-sys/LICENSE (MIT). The bundled duc
 
 Bundled third-party code in duckdb.tar.gz: brotli, concurrentqueue, fast_float, fastpforlib, fmt, fsst, httplib, hyperloglog, jaro_winkler, lz4, mbedtls, miniz, parquet, pcg, pdqsort, re2, ska_sort, skiplist, snappy, tdigest, thrift, utf8proc, vergesort, yyjson, zstd.
 
+Rust crates pulled in by duckdb that cargo-deny reports under an exception in deny.toml:
+- tiny-keccak 2.0.2, CC0-1.0 (public domain dedication). Comes in through ahash and arrow-array. It is linked into flightmind.exe.
+- webpki-roots 1.0.12, CDLA-Permissive-2.0. Used only by a build script (libduckdb-sys to ureq). No code of it ships.
+
 Two of them are dual-licensed in their source headers, and the licence is not yet chosen for this project:
 - mbedtls: "SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later".
 - zstd: "BSD-style license ... and the GPLv2 ... You may select, at your option, one of the above-listed licenses."
