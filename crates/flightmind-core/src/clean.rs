@@ -260,7 +260,10 @@ pub fn run_clean(
 
 /// Decodes the frames of `range` from `input` and writes the clean outputs for them into `out_dir`.
 /// Frames outside the range are read and counted, but not written. A range whose last frame is
-/// before its first frame fails with `RegionInvalid`, before `out_dir` is created.
+/// before its first frame fails with `RegionInvalid`, before `out_dir` is created. A first frame
+/// past the last frame fails with `RegionOutOfRange` once the input has been walked. The run then
+/// removes the `.partial` files it created and leaves every earlier output, `run.json` included,
+/// as it was.
 pub fn run_extract(
     input: &Path,
     out_dir: &Path,
@@ -293,9 +296,6 @@ fn run(
     check_outputs(input, &finals, opts.force)?;
     let registry = load_registry(opts.overlay_dir.as_deref())?;
     remove_partials(&finals)?;
-    if opts.force {
-        remove_if_exists(&outputs.run)?;
-    }
 
     let (header, opened) = open(input)?;
     let max_fault_bytes = opts.max_fault_bytes.unwrap_or(DEFAULT_MAX_BYTES);
@@ -306,7 +306,17 @@ fn run(
         outputs.envelopes.is_some().then_some(max_envelope_bytes),
     );
     let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts, range);
-    let stop = pipeline.read(opened)?;
+    let stop = match pipeline.read(opened) {
+        Ok(stop) => stop,
+        // A usage error found only after the walk: nothing was decoded, so the new .partial
+        // files are removed and every earlier output, run.json included, is left as it was.
+        Err(err @ PipelineError::RegionOutOfRange { .. }) => {
+            drop(pipeline);
+            remove_partials(&finals)?;
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     let Pipeline {
         mut counts,
         sinks,
@@ -318,6 +328,11 @@ fn run(
     let mut summary = summarize(counts, stop, input_bytes, &registry, started)?;
     if let Some(range) = range {
         summary.region = Some(region_of(region, range, input, input_bytes)?);
+    }
+    // With force, the old run.json goes just before the first output is renamed. A run that
+    // fails earlier keeps it, and the outputs it lists are still unchanged.
+    if opts.force {
+        remove_if_exists(&outputs.run)?;
     }
     let written = sinks.finish(opts.force)?;
 

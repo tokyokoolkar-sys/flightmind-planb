@@ -135,6 +135,23 @@ fn five_frames() -> Result<Vec<Frame>, Box<dyn Error>> {
     ])
 }
 
+/// Frames 0 to 4. Each frame is one clean CAT021 block followed by the 2-byte block header that
+/// cannot be read, so every frame carries one fault. Frame `index` has timestamp
+/// `TS + index * 1_000_000`.
+fn five_broken_frames() -> Result<Vec<Frame>, Box<dyn Error>> {
+    let mut frames = Vec::new();
+    for index in 0..5_u64 {
+        let mut broken = block_of(&[GOOD_RECORD.as_slice()])?;
+        broken.extend_from_slice(&[0x15, 0x01]);
+        frames.push(frame_of(
+            index,
+            udp_frame(&broken)?,
+            TS + index * 1_000_000,
+        )?);
+    }
+    Ok(frames)
+}
+
 /// Writes `frames` to `path` as a classic pcap. The parent directory must exist.
 fn write_frames(path: &Path, frames: &[Frame]) -> Result<(), Box<dyn Error>> {
     let mut out = PcapOut::create(path, &header())?;
@@ -222,6 +239,11 @@ fn lines_in_frames(text: &str, first: u64, last: u64) -> Result<String, Box<dyn 
         }
     }
     Ok(kept)
+}
+
+/// The first `count` lines of `text`, each with its newline.
+fn first_lines(text: &str, count: usize) -> String {
+    text.split_inclusive('\n').take(count).collect()
 }
 
 const PCAPNG_SHB: u32 = 0x0A0D_0D0A;
@@ -455,6 +477,10 @@ fn extract_first_past_eof_is_usage_error() -> TestResult {
     ));
     assert_eq!(err.exit_code(), 2);
     assert!(!out.join("run.json").exists());
+    assert!(
+        partial_files(&out)?.is_empty(),
+        "a usage error left .partial files"
+    );
     Ok(())
 }
 
@@ -1010,5 +1036,290 @@ fn extract_run_json_has_region_hash_and_no_input() -> TestResult {
             assert_eq!(recorded, sha256_hex(&out.join(name))?, "hash of {name}");
         }
     }
+    Ok(())
+}
+
+/// With `force`, a first frame past the end is a usage error. It must leave the earlier run's
+/// outputs as they were: the same bytes, and no `.partial` files in the output or envelopes folder.
+#[test]
+fn extract_force_first_past_eof_keeps_old_outputs() -> TestResult {
+    let (scratch, input) = input_of(
+        "extract_force_first_past_eof_keeps_old_outputs",
+        &three_frames()?,
+    )?;
+    let out = scratch.0.join("out");
+    let envelopes = scratch.0.join("envelopes.ndjson");
+    let options = CleanOptions {
+        force: true,
+        envelopes: Some(envelopes.clone()),
+        ..CleanOptions::default()
+    };
+    run_extract(
+        &input,
+        &out,
+        &options,
+        FrameRange {
+            first: 0,
+            last: Some(2),
+        },
+    )?;
+    let paths = [
+        out.join("clean.pcap"),
+        out.join("quarantine.pcap"),
+        out.join("faults.jsonl"),
+        out.join("summary.json"),
+        out.join("run.json"),
+        envelopes,
+    ];
+    let before: Vec<String> = paths
+        .iter()
+        .map(|path| sha256_hex(path))
+        .collect::<Result<_, _>>()?;
+
+    let result = run_extract(
+        &input,
+        &out,
+        &options,
+        FrameRange {
+            first: 3,
+            last: None,
+        },
+    );
+
+    let err = match result {
+        Err(err) => err,
+        Ok(_) => return Err("run_extract accepted a first frame past the end".into()),
+    };
+    assert!(matches!(
+        err,
+        PipelineError::RegionOutOfRange {
+            first: 3,
+            frames_in_file: 3
+        }
+    ));
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        partial_files(&out)?.is_empty(),
+        "a usage error left .partial files in the output folder"
+    );
+    assert!(
+        partial_files(&scratch.0)?.is_empty(),
+        "a usage error left .partial files in the envelopes folder"
+    );
+    for path in &paths {
+        assert!(path.exists(), "a usage error removed {}", path.display());
+    }
+    let after: Vec<String> = paths
+        .iter()
+        .map(|path| sha256_hex(path))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(before, after, "a usage error changed an earlier output");
+    Ok(())
+}
+
+/// A fault budget that runs out inside a region keeps, in faults.jsonl, the whole-file lines of
+/// that region up to the first refused line. The counters and the refused frame are reported with
+/// original frame indexes.
+#[test]
+fn extract_fault_budget_keeps_region_prefix_of_whole_file() -> TestResult {
+    let (scratch, input) = input_of(
+        "extract_fault_budget_keeps_region_prefix_of_whole_file",
+        &five_broken_frames()?,
+    )?;
+    let whole = scratch.0.join("whole");
+    run_clean(&input, &whole, &CleanOptions::default())?;
+    let text = fs::read_to_string(whole.join("faults.jsonl"))?;
+
+    let before = lines_in_frames(&text, 0, 1)?;
+    assert_eq!(
+        before.lines().count(),
+        2,
+        "frames 0 and 1 have one fault line each"
+    );
+    let region = lines_in_frames(&text, 2, 4)?;
+    assert_eq!(
+        region.lines().count(),
+        3,
+        "frames 2 to 4 have one fault line each"
+    );
+    let kept = first_lines(&region, 2);
+    let kept_bytes = u64::try_from(kept.len())?;
+    let refused = region.lines().nth(2).ok_or("region has no third line")?;
+    let refused_len = u64::try_from(refused.len())?;
+
+    for budget in [kept_bytes, kept_bytes + refused_len - 1] {
+        let out = scratch.0.join(format!("extract-{budget}"));
+        let options = CleanOptions {
+            max_fault_bytes: Some(budget),
+            ..CleanOptions::default()
+        };
+        let summary = run_extract(
+            &input,
+            &out,
+            &options,
+            FrameRange {
+                first: 2,
+                last: None,
+            },
+        )?;
+
+        assert_eq!(
+            fs::read_to_string(out.join("faults.jsonl"))?,
+            kept,
+            "faults.jsonl at budget {budget}"
+        );
+        let faults = &summary.faults_output;
+        assert_eq!(faults.max_bytes, budget, "max_bytes at budget {budget}");
+        assert_eq!(faults.envelopes, 3, "envelopes at budget {budget}");
+        assert_eq!(
+            faults.envelopes_written, 2,
+            "envelopes_written at budget {budget}"
+        );
+        assert_eq!(
+            faults.suppressed_by_budget, 1,
+            "suppressed_by_budget at budget {budget}"
+        );
+        assert_eq!(
+            faults.suppressed_by_frame_cap, 0,
+            "suppressed_by_frame_cap at budget {budget}"
+        );
+        assert_eq!(
+            faults.cap_lines_written, 0,
+            "cap_lines_written at budget {budget}"
+        );
+        assert_eq!(
+            faults.cap_lines_suppressed, 0,
+            "cap_lines_suppressed at budget {budget}"
+        );
+        assert_eq!(faults.lines_written, 2, "lines_written at budget {budget}");
+        assert_eq!(
+            faults.bytes_written, kept_bytes,
+            "bytes_written at budget {budget}"
+        );
+        assert!(faults.budget_reached, "budget_reached at budget {budget}");
+        // Original index, not the place in the region: the refused line is from frame 4.
+        assert_eq!(
+            faults.budget_reached_at_frame,
+            Some(4),
+            "budget_reached_at_frame at budget {budget}"
+        );
+    }
+
+    let shifted = scratch.0.join("whole-shifted");
+    let shifted_options = CleanOptions {
+        max_fault_bytes: Some(u64::try_from(before.len())? + kept_bytes),
+        ..CleanOptions::default()
+    };
+    let shifted_summary = run_clean(&input, &shifted, &shifted_options)?;
+    assert_eq!(
+        fs::read_to_string(shifted.join("faults.jsonl"))?,
+        format!("{before}{kept}")
+    );
+    assert_eq!(
+        shifted_summary.faults_output.budget_reached_at_frame,
+        Some(4)
+    );
+    assert_eq!(shifted_summary.faults_output.suppressed_by_budget, 1);
+    assert_eq!(shifted_summary.faults_output.envelopes_written, 4);
+    Ok(())
+}
+
+/// An envelope budget that runs out inside a region keeps, in envelopes.ndjson, the whole-file
+/// lines of that region up to the first refused line. The refused line belongs to frame 3, and
+/// the counters report that original frame index.
+#[test]
+fn extract_envelope_budget_keeps_region_prefix_of_whole_file() -> TestResult {
+    let (scratch, input) = input_of(
+        "extract_envelope_budget_keeps_region_prefix_of_whole_file",
+        &five_broken_frames()?,
+    )?;
+    let whole_envelopes = scratch.0.join("whole.ndjson");
+    let whole_options = CleanOptions {
+        envelopes: Some(whole_envelopes.clone()),
+        ..CleanOptions::default()
+    };
+    run_clean(&input, &scratch.0.join("whole"), &whole_options)?;
+    let text = fs::read_to_string(&whole_envelopes)?;
+
+    let before = lines_in_frames(&text, 0, 1)?;
+    let region = lines_in_frames(&text, 2, 4)?;
+    assert_eq!(
+        region.lines().count(),
+        6,
+        "frames 2 to 4 have six envelope lines"
+    );
+    let kept = first_lines(&region, 3);
+    let kept_bytes = u64::try_from(kept.len())?;
+    let refused = region.lines().nth(3).ok_or("region has no fourth line")?;
+    assert_eq!(frame_index_of(refused)?, 3, "the cut falls inside frame 3");
+    let refused_len = u64::try_from(refused.len())?;
+
+    for budget in [kept_bytes, kept_bytes + refused_len - 1] {
+        let out = scratch.0.join(format!("extract-{budget}"));
+        let envelopes = scratch.0.join(format!("extract-{budget}.ndjson"));
+        let options = CleanOptions {
+            envelopes: Some(envelopes.clone()),
+            max_envelope_bytes: Some(budget),
+            ..CleanOptions::default()
+        };
+        let summary = run_extract(
+            &input,
+            &out,
+            &options,
+            FrameRange {
+                first: 2,
+                last: None,
+            },
+        )?;
+
+        assert_eq!(
+            fs::read_to_string(&envelopes)?,
+            kept,
+            "envelopes.ndjson at budget {budget}"
+        );
+        let output = summary
+            .envelopes_output
+            .as_ref()
+            .ok_or("extract run has no envelopes output")?;
+        assert_eq!(output.max_bytes, budget, "max_bytes at budget {budget}");
+        assert_eq!(output.envelopes, 6, "envelopes at budget {budget}");
+        assert_eq!(
+            output.envelopes_written, 3,
+            "envelopes_written at budget {budget}"
+        );
+        assert_eq!(
+            output.suppressed_by_budget, 3,
+            "suppressed_by_budget at budget {budget}"
+        );
+        assert_eq!(
+            output.bytes_written, kept_bytes,
+            "bytes_written at budget {budget}"
+        );
+        assert!(output.budget_reached, "budget_reached at budget {budget}");
+        assert_eq!(
+            output.budget_reached_at_frame,
+            Some(3),
+            "budget_reached_at_frame at budget {budget}"
+        );
+        assert!(
+            !summary.faults_output.budget_reached,
+            "faults budget was not set, at budget {budget}"
+        );
+    }
+
+    let shifted = scratch.0.join("shifted.ndjson");
+    let shifted_options = CleanOptions {
+        envelopes: Some(shifted.clone()),
+        max_envelope_bytes: Some(u64::try_from(before.len())? + kept_bytes),
+        ..CleanOptions::default()
+    };
+    let shifted_summary = run_clean(&input, &scratch.0.join("whole-shifted"), &shifted_options)?;
+    assert_eq!(fs::read_to_string(&shifted)?, format!("{before}{kept}"));
+    let shifted_output = shifted_summary
+        .envelopes_output
+        .as_ref()
+        .ok_or("whole-file run has no envelopes output")?;
+    assert_eq!(shifted_output.budget_reached_at_frame, Some(3));
+    assert_eq!(shifted_output.suppressed_by_budget, 3);
     Ok(())
 }
