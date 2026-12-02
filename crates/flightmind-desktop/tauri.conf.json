@@ -1,0 +1,21 @@
+{
+  "productName": "FlightMind View",
+  "version": "0.1.0",
+  "identifier": "com.flightmind.view",
+  "build": {
+    "frontendDist": "../flightmind-view/ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      { "label": "main", "title": "FlightMind View", "width": 1280, "height": 800 }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://tile.openstreetmap.org; connect-src 'self' ipc: http://ipc.localhost https://tile.openstreetmap.org; worker-src blob:; child-src blob:"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"]
+  }
+}

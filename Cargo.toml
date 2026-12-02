@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/flightmind-core"]
+members = ["crates/flightmind-core", "crates/flightmind-view", "crates/flightmind-desktop"]
 resolver = "2"
 
 [workspace.package]

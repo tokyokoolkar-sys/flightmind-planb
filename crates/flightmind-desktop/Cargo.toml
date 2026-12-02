@@ -1,0 +1,23 @@
+[package]
+name = "flightmind-desktop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "flightmind_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "flightmind-view"
+path = "src/main.rs"
+
+[dependencies]
+flightmind-view = { path = "../flightmind-view" }
+serde_json = "1"
+tauri = { version = "=2.13.0", features = ["custom-protocol"] }
+rfd = { version = "=0.18.0", default-features = false, features = ["common-controls-v6"] }
+
+[build-dependencies]
+tauri-build = "=2.8.0"
