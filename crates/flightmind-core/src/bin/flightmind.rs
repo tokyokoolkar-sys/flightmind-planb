@@ -50,6 +50,9 @@ enum Command {
         /// Largest size of envelopes.ndjson in bytes. Default 8589934592 (8 GiB).
         #[arg(long, value_name = "BYTES")]
         max_envelope_bytes: Option<u64>,
+        /// Also write the track index to this DuckDB file (feature index).
+        #[arg(long)]
+        index: Option<PathBuf>,
     },
     /// Sort only the frames from `--first-frame` to `--last-frame` of a recording into clean and
     /// quarantined outputs.
@@ -80,6 +83,9 @@ enum Command {
         /// Largest size of envelopes.ndjson in bytes. Default 8589934592 (8 GiB).
         #[arg(long, value_name = "BYTES")]
         max_envelope_bytes: Option<u64>,
+        /// Also write the track index to this DuckDB file (feature index).
+        #[arg(long)]
+        index: Option<PathBuf>,
     },
     /// Write every envelope of a recording to an NDJSON file, one JSON object per line.
     Decode {
@@ -129,6 +135,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             force,
             max_fault_bytes,
             max_envelope_bytes,
+            index,
         } => {
             let opts = CleanOptions {
                 force,
@@ -136,6 +143,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
                 envelopes,
                 max_fault_bytes,
                 max_envelope_bytes,
+                index,
             };
             let summary = run_clean(&input, &out, &opts)?;
             println!("{}", to_json(&summary)?);
@@ -158,6 +166,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             force,
             max_fault_bytes,
             max_envelope_bytes,
+            index,
         } => {
             let opts = CleanOptions {
                 force,
@@ -165,6 +174,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
                 envelopes,
                 max_fault_bytes,
                 max_envelope_bytes,
+                index,
             };
             let range = FrameRange {
                 first: first_frame,

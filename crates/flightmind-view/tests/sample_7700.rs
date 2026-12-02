@@ -20,15 +20,24 @@ fn team_sample_demo104_is_tagged_squawk_7700() -> Result<(), Box<dyn Error>> {
     let list = session.aircraft_list();
     let entries = list.as_array().ok_or("the aircraft list is not an array")?;
     let first = entries.first().ok_or("the list is empty")?;
-    assert_eq!(first["callsign"], "DEMO104", "the tagged aircraft comes first");
-    let tags = first["tags"].as_array().ok_or("DEMO104 has no tags array")?;
+    assert_eq!(
+        first["callsign"], "DEMO104",
+        "the tagged aircraft comes first"
+    );
+    let tags = first["tags"]
+        .as_array()
+        .ok_or("DEMO104 has no tags array")?;
     assert_eq!(tags.len(), 1, "DEMO104 has one tag");
     assert_eq!(tags[0]["tag"], "squawk_7700");
     assert_eq!(tags[0]["records"], 3);
 
     let second = entries.get(1).ok_or("DEMO101 is missing from the list")?;
     assert_eq!(second["callsign"], "DEMO101");
-    assert_eq!(second["tags"], Value::Array(Vec::new()), "DEMO101 has no tag");
+    assert_eq!(
+        second["tags"],
+        Value::Array(Vec::new()),
+        "DEMO101 has no tag"
+    );
 
     assert_eq!(session.run_summary()["tagged_aircraft"], 1);
     Ok(())

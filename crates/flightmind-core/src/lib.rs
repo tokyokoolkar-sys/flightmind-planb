@@ -17,6 +17,8 @@ pub mod envelope;
 pub mod fault;
 pub mod flat;
 pub mod frame;
+#[cfg(feature = "index")]
+pub mod index;
 pub mod sink;
 pub mod spec;
 pub mod summary;

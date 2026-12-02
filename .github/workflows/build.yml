@@ -1,0 +1,220 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 1'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+
+jobs:
+  fast-checks:
+    name: fmt, licences, UI
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version && cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          cache-targets: 'false'
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: cargo fmt --check
+        run: cargo fmt --all --check
+      - name: Install cargo-deny 0.22.2
+        run: cargo install cargo-deny --version 0.22.2 --locked
+      - name: cargo deny check licenses
+        run: cargo deny check licenses
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: crates/flightmind-view/ui/package-lock.json
+      - name: npm ci
+        working-directory: crates/flightmind-view/ui
+        run: npm ci --ignore-scripts
+      - name: UI typecheck
+        working-directory: crates/flightmind-view/ui
+        run: npm run typecheck
+      - name: UI tests
+        working-directory: crates/flightmind-view/ui
+        run: npm test
+      - name: UI build
+        working-directory: crates/flightmind-view/ui
+        run: npm run build
+
+  advisories:
+    name: RustSec advisories (not a required check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          cache-targets: 'false'
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-deny 0.22.2
+        run: cargo install cargo-deny --version 0.22.2 --locked
+      - name: cargo deny check advisories
+        run: cargo deny check advisories
+
+  windows:
+    name: Windows build, tests, byte identity
+    if: github.event_name != 'schedule'
+    runs-on: windows-2025
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out files exactly as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain from rust-toolchain.toml
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: crates/flightmind-view/ui/package-lock.json
+      - name: Build the UI (the desktop app embeds ui/dist at compile time)
+        working-directory: crates/flightmind-view/ui
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --ignore-scripts
+          npm run build
+      - name: clippy -D warnings
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: cargo build (workspace)
+        run: cargo build --workspace --locked
+      - name: cargo test (workspace)
+        run: cargo test --workspace --locked
+      - name: cargo test (core, all features)
+        run: cargo test -p flightmind-core --all-features --locked
+      - name: Tests not run in CI (need real data on Kool's machine)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = @(cargo test --workspace --locked -- --list --ignored |
+            Where-Object { $_ -match ': test$' } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+          $expected = @(Get-Content -LiteralPath .github/baseline/ignored-tests.txt |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
+          if ($actual.Count -eq 0) { throw 'No ignored tests were listed; the list command did not work.' }
+          if ($expected.Count -eq 0) { throw '.github/baseline/ignored-tests.txt is empty.' }
+          '### Tests not run in CI' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          'They need recordings or network on Kool''s machine. Run them there before a release.' |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          foreach ($t in $actual) {
+            Write-Output "::warning title=Not run in CI::$t"
+            "- $t" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          $diff = Compare-Object -ReferenceObject $expected -DifferenceObject $actual
+          if ($diff) {
+            $diff | Format-Table -AutoSize | Out-String | Write-Output
+            throw 'The ignored tests differ from .github/baseline/ignored-tests.txt.'
+          }
+      - name: Release build (all three exes, core with all features)
+        run: cargo build --workspace --release --all-features --locked
+      - name: Byte identity, 10 MiB seed 7
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = Join-Path $env:RUNNER_TEMP 'byte-identity'
+          Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $work | Out-Null
+          $pcap = Join-Path $work 'gen-061144.pcap'
+          $out = Join-Path $work 'clean'
+          cargo run --release --locked -p flightmind-core --all-features --example gen_big -- --out $pcap --target-bytes 10485760 --seed 7
+          & .\target\release\flightmind.exe clean $pcap --out $out --envelopes (Join-Path $out 'envelopes.ndjson')
+          $lines = @(foreach ($name in 'clean.pcap', 'quarantine.pcap', 'faults.jsonl', 'envelopes.ndjson') {
+            '{0} {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $out $name)).Hash, $name
+          })
+          $lines | Set-Content -LiteralPath (Join-Path $work 'byte-identity.sha256') -Encoding ascii
+          $lines | Write-Output
+          $expected = @(Get-Content -LiteralPath .github/baseline/seed7-10mib.sha256 |
+            ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+          if ($expected.Count -ne 4) { throw 'The baseline file must hold exactly 4 lines.' }
+          $diff = Compare-Object -ReferenceObject $expected -DifferenceObject $lines
+          if ($diff) {
+            $diff | Format-Table -AutoSize | Out-String | Write-Output
+            throw 'Byte identity failed: output hashes differ from .github/baseline/seed7-10mib.sha256.'
+          }
+          'Byte identity: 4 of 4 files match the baseline.' | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Stage the artifact
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'artifact'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          foreach ($exe in 'flightmind-view.exe', 'flightmind-view-serve.exe', 'flightmind.exe') {
+            Copy-Item -LiteralPath (Join-Path 'target\release' $exe) -Destination $stage
+          }
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'byte-identity\byte-identity.sha256') -Destination $stage
+          Get-ChildItem -LiteralPath $stage -Filter *.exe | Sort-Object Name | ForEach-Object {
+            '{0}  {1}' -f (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flightmind-win-x64-${{ github.sha }}
+          path: ${{ runner.temp }}/artifact
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/v') && 90 || (github.event_name == 'pull_request' && 3 || 7) }}
+
+  release:
+    name: Draft GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [fast-checks, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: flightmind-win-x64-${{ github.sha }}
+          path: release
+      - name: Create a draft release (Kool publishes it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

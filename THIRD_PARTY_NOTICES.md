@@ -53,3 +53,15 @@ npm packages (crates/flightmind-view/ui)
 - vite 8.4.0, MIT; @vitejs/plugin-react 6.3.0, MIT (build only).
 - typescript 7.0.2, Apache-2.0; vitest 5.1.2, MIT (build and tests only).
 - @types/react and @types/react-dom 19.x, MIT (types only).
+
+# DuckDB (flightmind-core, feature index)
+flightmind-core writes the index file with DuckDB. The Rust crates are duckdb 1.20001.0 and libduckdb-sys 1.20001.0, both MIT. The bundled DuckDB core is v2.0.1 (commit 8d78114e90a53823803660bf821f6073ac87da8c), from the DUCKDB_RELEASE lines in libduckdb-sys .duckdb-release. DuckDB is MIT licensed.
+
+Licence files in the crate sources: libduckdb-sys/LICENSE (MIT). The bundled duckdb.tar.gz contains no LICENSE or NOTICE file for its third-party directories.
+
+Bundled third-party code in duckdb.tar.gz: brotli, concurrentqueue, fast_float, fastpforlib, fmt, fsst, httplib, hyperloglog, jaro_winkler, lz4, mbedtls, miniz, parquet, pcg, pdqsort, re2, ska_sort, skiplist, snappy, tdigest, thrift, utf8proc, vergesort, yyjson, zstd.
+
+Two of them are dual-licensed in their source headers, and the licence is not yet chosen for this project:
+- mbedtls: "SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later".
+- zstd: "BSD-style license ... and the GPLv2 ... You may select, at your option, one of the above-listed licenses."
+No GPL, LGPL or AGPL licence text is in the source. Choose the Apache-2.0 or BSD-3-Clause option before release.

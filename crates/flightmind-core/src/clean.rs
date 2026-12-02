@@ -20,6 +20,8 @@ use crate::block::{decode_block, split_datagram, BlockOutcome, RecordStatus, Spl
 use crate::envelope::{BlockCtx, Envelope, FrameCtx, HealthStatus, Suppressed};
 use crate::fault::{Fault, FaultCode, Severity};
 use crate::frame::{udp_of, FileHeader, Frame, FrameOutcome, FrameReader, UdpDatagram};
+#[cfg(feature = "index")]
+use crate::index::{partial_paths, IndexError, IndexOutput, IndexRow, IndexWriter};
 use crate::sink::envelopes::{partial_path_of, push_line, EnvelopeWriter};
 use crate::sink::faults::is_faults_envelope;
 use crate::sink::pcap_out::PcapOut;
@@ -59,6 +61,9 @@ pub struct CleanOptions {
     pub max_fault_bytes: Option<u64>,
     /// Largest size in bytes of envelopes.ndjson. None means [`DEFAULT_MAX_ENVELOPE_BYTES`].
     pub max_envelope_bytes: Option<u64>,
+    /// Also write the track index to this DuckDB file. Exists only with the `index` feature.
+    #[cfg(feature = "index")]
+    pub index: Option<PathBuf>,
 }
 
 /// The frames to decode in an extract run. Both ends are frame indexes, counted from 0, and both
@@ -137,6 +142,11 @@ pub struct RunSummary {
     /// The decoded frame region of an extract run. None for a clean run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<Region>,
+    /// The track index written by this run. None when no index was asked for. Exists only with
+    /// the `index` feature.
+    #[cfg(feature = "index")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_output: Option<IndexOutput>,
 }
 
 /// What happened to the envelopes sent to faults.jsonl. Every envelope offered is counted once,
@@ -205,6 +215,8 @@ pub enum PipelineError {
     OutputExists { path: PathBuf },
     #[error("two outputs resolve to the same file: {}", .path.display())]
     OutputClash { path: PathBuf },
+    #[error("{}: {message}", .path.display())]
+    Index { path: PathBuf, message: String },
     /// Boxed so that `PipelineError` stays under clippy's `result_large_err` size limit.
     #[error(transparent)]
     Overlay(Box<OverlayError>),
@@ -233,7 +245,9 @@ impl PipelineError {
             | PipelineError::Overlay(_)
             | PipelineError::RegionInvalid { .. }
             | PipelineError::RegionOutOfRange { .. } => 2,
-            PipelineError::Io { .. } | PipelineError::Internal(_) => 1,
+            PipelineError::Io { .. } | PipelineError::Internal(_) | PipelineError::Index { .. } => {
+                1
+            }
         }
     }
 }
@@ -295,18 +309,19 @@ fn run(
     let started = Instant::now();
     let input_bytes = input_len(input)?;
     fs::create_dir_all(out_dir).map_err(|err| io_at(out_dir, err))?;
-    let outputs = Outputs::new(out_dir, opts.envelopes.as_deref());
+    let outputs = Outputs::new(out_dir, opts);
     let finals = outputs.finals();
     check_outputs(input, &finals, opts.force)?;
     let registry = load_registry(opts.overlay_dir.as_deref())?;
-    remove_partials(&finals)?;
+    remove_run_partials(&outputs)?;
 
     let (header, opened) = open(input)?;
     let max_fault_bytes = opts.max_fault_bytes.unwrap_or(DEFAULT_MAX_BYTES);
     let max_envelope_bytes = opts
         .max_envelope_bytes
         .unwrap_or(DEFAULT_MAX_ENVELOPE_BYTES);
-    let sinks = Sinks::for_clean(&outputs, &header, max_fault_bytes, max_envelope_bytes)?;
+    let mut sinks = Sinks::for_clean(&outputs, &header, max_fault_bytes, max_envelope_bytes)?;
+    sinks.open_index(opts, input, input_bytes, &registry)?;
     let counts = Counts::new(
         max_fault_bytes,
         outputs.envelopes.is_some().then_some(max_envelope_bytes),
@@ -318,14 +333,14 @@ fn run(
         // files are removed and every earlier output, run.json included, is left as it was.
         Err(err @ PipelineError::RegionOutOfRange { .. }) => {
             drop(pipeline);
-            remove_partials(&finals)?;
+            remove_run_partials(&outputs)?;
             return Err(err);
         }
         Err(err) => return Err(err),
     };
     let Pipeline {
         mut counts,
-        sinks,
+        mut sinks,
         region,
         ..
     } = pipeline;
@@ -340,6 +355,8 @@ fn run(
     if opts.force {
         remove_if_exists(&outputs.run)?;
     }
+    // The index is finished before run.json is written. It is not listed in run.json outputs.
+    sinks.finish_index(&mut summary)?;
     let written = sinks.finish(opts.force)?;
 
     let mut outputs_record = BTreeMap::new();
@@ -398,17 +415,21 @@ struct Outputs {
     summary: PathBuf,
     run: PathBuf,
     envelopes: Option<PathBuf>,
+    #[cfg(feature = "index")]
+    index: Option<PathBuf>,
 }
 
 impl Outputs {
-    fn new(out_dir: &Path, envelopes: Option<&Path>) -> Outputs {
+    fn new(out_dir: &Path, opts: &CleanOptions) -> Outputs {
         Outputs {
             clean: out_dir.join(CLEAN_NAME),
             quarantine: out_dir.join(QUARANTINE_NAME),
             faults: out_dir.join(FAULTS_NAME),
             summary: out_dir.join(SUMMARY_NAME),
             run: out_dir.join(RUN_NAME),
-            envelopes: envelopes.map(Path::to_path_buf),
+            envelopes: opts.envelopes.clone(),
+            #[cfg(feature = "index")]
+            index: opts.index.clone(),
         }
     }
 
@@ -421,6 +442,8 @@ impl Outputs {
             self.run.clone(),
         ];
         paths.extend(self.envelopes.iter().cloned());
+        #[cfg(feature = "index")]
+        paths.extend(self.index.iter().cloned());
         paths
     }
 }
@@ -488,6 +511,9 @@ struct Sinks {
     quarantine: Option<Sink<PcapOut>>,
     faults: Option<Sink<EnvelopeWriter>>,
     envelopes: Option<Sink<EnvelopeWriter>>,
+    /// The track index, when `--index` was given.
+    #[cfg(feature = "index")]
+    index: Option<Sink<IndexWriter>>,
 }
 
 impl Sinks {
@@ -520,6 +546,8 @@ impl Sinks {
                 |path| EnvelopeWriter::create(path, max_fault_bytes),
             )?),
             envelopes,
+            #[cfg(feature = "index")]
+            index: None,
         })
     }
 
@@ -531,7 +559,67 @@ impl Sinks {
             envelopes: Some(Sink::open(file_name_of(ndjson), ndjson, |path| {
                 EnvelopeWriter::create(path, max_envelope_bytes)
             })?),
+            #[cfg(feature = "index")]
+            index: None,
         })
+    }
+
+    /// Creates the track index when `opts.index` is set. It is created after the other sinks.
+    #[cfg(feature = "index")]
+    fn open_index(
+        &mut self,
+        opts: &CleanOptions,
+        input: &Path,
+        input_bytes: u64,
+        registry: &SpecRegistry,
+    ) -> Result<(), PipelineError> {
+        let Some(path) = &opts.index else {
+            return Ok(());
+        };
+        // IndexWriter::create refuses an existing file, so --force removes the old index first.
+        if opts.force {
+            remove_if_exists(path)?;
+        }
+        let source_file = file_name_of(input);
+        let writer = IndexWriter::create(path, &source_file, input_bytes, &spec_rev_of(registry))
+            .map_err(|err| index_error(path, err))?;
+        self.index = Some(Sink {
+            name: file_name_of(path),
+            path: path.clone(),
+            out: writer,
+        });
+        Ok(())
+    }
+
+    #[cfg(not(feature = "index"))]
+    fn open_index(
+        &mut self,
+        _opts: &CleanOptions,
+        _input: &Path,
+        _input_bytes: u64,
+        _registry: &SpecRegistry,
+    ) -> Result<(), PipelineError> {
+        Ok(())
+    }
+
+    /// Finishes the track index, if one is open, with the run's `complete` flag. Its counts go to
+    /// `summary`. Run this before run.json is written.
+    #[cfg(feature = "index")]
+    fn finish_index(&mut self, summary: &mut RunSummary) -> Result<(), PipelineError> {
+        let Some(index) = self.index.take() else {
+            return Ok(());
+        };
+        let Sink { path, out, .. } = index;
+        let output = out
+            .finish(summary.complete)
+            .map_err(|err| index_error(&path, err))?;
+        summary.index_output = Some(output);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "index"))]
+    fn finish_index(&mut self, _summary: &mut RunSummary) -> Result<(), PipelineError> {
+        Ok(())
     }
 
     /// Copies the byte count and the budget refusals of each envelope writer into `counts`.
@@ -622,6 +710,9 @@ struct Pipeline<'a> {
     /// The frames to decode, or None to decode every frame.
     range: Option<FrameRange>,
     region: RegionTrack,
+    /// Seq of the next index row. It counts only the rows appended to the index.
+    #[cfg(feature = "index")]
+    index_seq: u64,
 }
 
 /// What the reader saw of an extract run's frame region. Filled in while the frames are read.
@@ -677,6 +768,8 @@ impl<'a> Pipeline<'a> {
             line: Vec::new(),
             range,
             region: RegionTrack::default(),
+            #[cfg(feature = "index")]
+            index_seq: 0,
         }
     }
 
@@ -762,7 +855,7 @@ impl<'a> Pipeline<'a> {
                     frame,
                 };
                 if let Some(envelope) = Envelope::from_frame_fault(&ctx, &fault) {
-                    self.emit(&envelope)?;
+                    self.emit(frame, &envelope)?;
                 }
                 false
             }
@@ -825,7 +918,7 @@ impl<'a> Pipeline<'a> {
                         bytes: span(payload, offset, len),
                     };
                     if let Some(envelope) = Envelope::from_block_fault(&ctx, &fault) {
-                        self.emit(&envelope)?;
+                        self.emit(frame, &envelope)?;
                     }
                 }
                 SplitItem::Block { offset, cat, bytes } => {
@@ -872,7 +965,7 @@ impl<'a> Pipeline<'a> {
                     for fault in &envelope.health.faults {
                         self.count(fault, state);
                     }
-                    self.emit(&envelope)?;
+                    self.emit(ctx.frame.frame, &envelope)?;
                 }
             }
         }
@@ -894,8 +987,13 @@ impl<'a> Pipeline<'a> {
 
     /// Writes one envelope as an NDJSON line to the envelopes file. It also goes to faults.jsonl when
     /// its status is RECOVERED or QUARANTINED and its frame is within the cap. Each file's byte
-    /// budget may refuse the line, and the refusal is counted.
-    fn emit(&mut self, envelope: &Envelope) -> Result<(), PipelineError> {
+    /// budget may refuse the line, and the refusal is counted. `source_frame` is the frame the
+    /// envelope was made from. The index gets the envelope first and ignores the byte budgets.
+    fn emit(&mut self, source_frame: &Frame, envelope: &Envelope) -> Result<(), PipelineError> {
+        #[cfg(feature = "index")]
+        self.index_row(source_frame, envelope)?;
+        #[cfg(not(feature = "index"))]
+        let _ = source_frame;
         let frame = envelope.provenance.frame_index;
         let to_envelopes = self.sinks.envelopes.is_some();
         let to_faults = self.sinks.faults.is_some() && is_faults_envelope(envelope);
@@ -932,6 +1030,28 @@ impl<'a> Pipeline<'a> {
                 bump(&mut out.suppressed_by_budget);
             }
         }
+        Ok(())
+    }
+
+    /// Appends the row of a record envelope to the index. A block-level fault has no row, so it
+    /// does not use a seq value.
+    #[cfg(feature = "index")]
+    fn index_row(
+        &mut self,
+        source_frame: &Frame,
+        envelope: &Envelope,
+    ) -> Result<(), PipelineError> {
+        let Some(index) = self.sinks.index.as_mut() else {
+            return Ok(());
+        };
+        let Some(row) = IndexRow::from_envelope(self.index_seq, source_frame, envelope) else {
+            return Ok(());
+        };
+        index
+            .out
+            .append(row)
+            .map_err(|err| index_error(&index.path, err))?;
+        bump(&mut self.index_seq);
         Ok(())
     }
 
@@ -1003,10 +1123,7 @@ fn summarize(
         frames_quarantined: counts.quarantined,
         records_by_status: counts.records,
         faults_by_code: counts.faults,
-        spec_rev: registry
-            .get(21)
-            .map(|spec| spec.spec_rev.clone())
-            .unwrap_or_default(),
+        spec_rev: spec_rev_of(registry),
         overlays: u64::try_from(registry.overlays().len()).unwrap_or(u64::MAX),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         complete: stop.is_none(),
@@ -1015,7 +1132,17 @@ fn summarize(
         faults_output: counts.faults_out,
         envelopes_output: counts.envelopes_file.then_some(counts.envelopes_out),
         region: None,
+        #[cfg(feature = "index")]
+        index_output: None,
     })
+}
+
+/// The spec revision of the CAT021 spec, as written to summary.json and the index.
+fn spec_rev_of(registry: &SpecRegistry) -> String {
+    registry
+        .get(21)
+        .map(|spec| spec.spec_rev.clone())
+        .unwrap_or_default()
 }
 
 /// Checks the frame cap and byte budget counts of both outputs against each other.
@@ -1212,6 +1339,37 @@ fn remove_partials(finals: &[PathBuf]) -> Result<(), PipelineError> {
         remove_if_exists(&partial_path_of(path))?;
     }
     Ok(())
+}
+
+/// [`remove_partials`] for every output of a clean or extract run, and the index's DuckDB
+/// write-ahead log too.
+fn remove_run_partials(outputs: &Outputs) -> Result<(), PipelineError> {
+    remove_partials(&outputs.finals())?;
+    #[cfg(feature = "index")]
+    if let Some(index) = &outputs.index {
+        for path in partial_paths(index) {
+            remove_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Maps an index error to a pipeline error for the index file at `index`. A file that already
+/// exists is a usage error, as it is for every other output.
+#[cfg(feature = "index")]
+fn index_error(index: &Path, err: IndexError) -> PipelineError {
+    match err {
+        IndexError::Exists { path } => PipelineError::OutputExists { path },
+        // A database message already names its own file, so only the message is kept.
+        IndexError::Db { message, .. } => PipelineError::Index {
+            path: index.to_path_buf(),
+            message,
+        },
+        other => PipelineError::Index {
+            path: index.to_path_buf(),
+            message: other.to_string(),
+        },
+    }
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), PipelineError> {
