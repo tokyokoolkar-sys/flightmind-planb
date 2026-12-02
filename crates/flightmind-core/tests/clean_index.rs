@@ -11,6 +11,9 @@ use duckdb::Connection;
 use etherparse::PacketBuilder;
 use flightmind_core::clean::{run_clean, run_extract, CleanOptions, FrameRange, PipelineError};
 use flightmind_core::frame::{FileHeader, Frame};
+use flightmind_core::index::read::{PageFilter, TrackIndex};
+use flightmind_core::index::schema::HealthCode;
+use flightmind_core::index::IndexRow;
 use flightmind_core::sink::pcap_out::PcapOut;
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
@@ -162,6 +165,29 @@ fn three_frame_input(name: &str) -> Result<(Scratch, PathBuf), Box<dyn Error>> {
     Ok((scratch, input))
 }
 
+/// Writes the 3-frame input plus a fourth frame into a fresh scratch directory and returns
+/// (scratch, input path). The fourth frame's block has one RECOVERED record and then one
+/// QUARANTINED record. The bytes are the layout of `tail_block_recording` in tests/clean.rs.
+fn faulted_input(name: &str) -> Result<(Scratch, PathBuf), Box<dyn Error>> {
+    let scratch = Scratch::new(name);
+    fs::create_dir_all(&scratch.0)?;
+    let input = scratch.0.join("input.pcap");
+    let pair: &[u8] = &[0x40, 0x00];
+    let tail: &[u8] = &[0x40];
+    let mut frames = three_frames()?;
+    frames.push(frame_of(
+        3,
+        udp_frame(&block_of(&[pair, tail])?)?,
+        TS + 3_000_000,
+    )?);
+    let mut out = PcapOut::create(&input, &header())?;
+    for frame in frames {
+        out.write_frame(&frame)?;
+    }
+    out.finish()?;
+    Ok((scratch, input))
+}
+
 /// The index file of a run whose outputs are in `out`.
 fn index_path_of(out: &Path) -> PathBuf {
     out.join("index.duckdb")
@@ -201,6 +227,23 @@ fn index_records(path: &Path) -> Result<(u64, Option<u64>), Box<dyn Error>> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok((u64::try_from(count)?, first_frame))
+}
+
+/// Every row of the index, read with `TrackIndex::page` in seq order.
+fn all_index_rows(path: &Path) -> Result<Vec<IndexRow>, Box<dyn Error>> {
+    let index = TrackIndex::open(path)?;
+    let filter = PageFilter::default();
+    let mut rows = Vec::new();
+    let mut after = None;
+    loop {
+        // 1,000 is the largest page `TrackIndex::page` takes.
+        let page = index.page(&filter, after, 1_000)?;
+        rows.extend(page.rows);
+        match page.next_after_seq {
+            Some(next) => after = Some(next),
+            None => return Ok(rows),
+        }
+    }
 }
 
 /// The `complete` and `finished` flags of the index.
@@ -333,5 +376,36 @@ fn clean_index_of_a_run_stopped_by_a_file_fault_is_incomplete() -> TestResult {
     let (complete, finished) = index_flags(&index_path_of(&out))?;
     assert!(!complete);
     assert!(finished);
+    Ok(())
+}
+
+#[test]
+fn index_rows_equal_with_and_without_envelopes() -> TestResult {
+    let (scratch, input) = faulted_input("index_rows_equal_with_and_without_envelopes")?;
+    let dir_a = scratch.0.join("a");
+    let dir_b = scratch.0.join("b");
+    let with_envelopes = CleanOptions {
+        envelopes: Some(dir_a.join("envelopes.ndjson")),
+        ..index_options(&dir_a)
+    };
+
+    let summary = run_clean(&input, &dir_a, &with_envelopes)?;
+    run_clean(&input, &dir_b, &index_options(&dir_b))?;
+
+    let faulted = summary.records_by_status.recovered + summary.records_by_status.quarantined;
+    assert!(
+        faulted > 0,
+        "the fixture has no RECOVERED or QUARANTINED record"
+    );
+    let rows_a = all_index_rows(&index_path_of(&dir_a))?;
+    assert!(!rows_a.is_empty(), "the run with envelopes wrote no rows");
+    assert!(
+        rows_a.iter().any(|row| row.status != HealthCode::Ok),
+        "no row of the run with envelopes has a faulted status"
+    );
+    assert_eq!(all_index_rows(&index_path_of(&dir_b))?, rows_a);
+    let aircraft_a = TrackIndex::open(&index_path_of(&dir_a))?.aircraft()?;
+    let aircraft_b = TrackIndex::open(&index_path_of(&dir_b))?.aircraft()?;
+    assert_eq!(aircraft_b, aircraft_a);
     Ok(())
 }

@@ -2,8 +2,11 @@
 
 use serde_json::{Map, Value as Json};
 
-use crate::envelope::Envelope;
+use crate::block::RecordOutcome;
+use crate::envelope::{health_status, index_items, BlockCtx, Envelope};
 use crate::frame::Frame;
+use crate::spec::ir::RegisteredSpec;
+use crate::summary::summarize;
 
 use super::schema::HealthCode;
 
@@ -40,44 +43,100 @@ impl IndexRow {
     pub fn from_envelope(seq: u64, frame: &Frame, env: &Envelope) -> Option<IndexRow> {
         let block_index = env.provenance.block_index_in_frame?;
         let record_index = env.provenance.record_index_in_block?;
-        let items = &env.asterix.items;
-        let (lat, lon) = position(items);
-        Some(IndexRow {
+        // The envelope writes `frame.ts_ns` as this decimal string, so the fallback is the
+        // same value.
+        let pcap_ts_ns = env
+            .provenance
+            .pcap_ts_ns
+            .parse::<u64>()
+            .unwrap_or(frame.ts_ns);
+        Some(from_parts(
             seq,
-            frame_index: frame.index,
+            frame,
             block_index,
             record_index,
-            frame_file_offset: frame.file_offset,
-            // The envelope writes `frame.ts_ns` as this decimal string, so the fallback is the
-            // same value.
-            pcap_ts_ns: env
-                .provenance
-                .pcap_ts_ns
-                .parse::<u64>()
-                .unwrap_or(frame.ts_ns),
-            status: HealthCode::from(env.health.status),
-            category: env.asterix.category,
-            sac: env.asterix.sac,
-            sic: env.asterix.sic,
-            tod_s: env.asterix.tod_seconds,
-            icao24: item_value(items, "I080", "/raw")
-                .and_then(Json::as_u64)
-                .and_then(|raw| u32::try_from(raw).ok())
-                .filter(|raw| *raw <= MAX_ICAO24),
-            callsign: item_value(items, "I170", "/value")
-                .and_then(Json::as_str)
-                .map(str::trim_end)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-            squawk: item_value(items, "I070", "/MODE3A/value")
-                .and_then(Json::as_str)
-                .map(str::to_owned),
-            lat,
-            lon,
-            alt_ft: item_value(items, "I145", "/value")
-                .and_then(Json::as_f64)
-                .map(|flight_level| flight_level * FLIGHT_LEVEL_TO_FEET),
-        })
+            pcap_ts_ns,
+            HealthCode::from(env.health.status),
+            env.asterix.category,
+            env.asterix.sac,
+            env.asterix.sic,
+            env.asterix.tod_seconds,
+            &env.asterix.items,
+        ))
+    }
+
+    /// The row that `from_envelope` gives for `Envelope::from_record(ctx, spec, record_index,
+    /// outcome)`, built without the envelope. It always returns a row.
+    pub fn from_record(
+        seq: u64,
+        ctx: &BlockCtx<'_>,
+        spec: &RegisteredSpec,
+        record_index: u32,
+        outcome: &RecordOutcome,
+    ) -> IndexRow {
+        let summary = summarize(&spec.spec, &outcome.record);
+        let items = index_items(spec, &outcome.record);
+        from_parts(
+            seq,
+            ctx.frame.frame,
+            ctx.block_index,
+            record_index,
+            ctx.frame.frame.ts_ns,
+            HealthCode::from(health_status(outcome.status)),
+            Some(spec.spec.category),
+            summary.sac,
+            summary.sic,
+            summary.tod_seconds,
+            &items,
+        )
+    }
+}
+
+/// The row from the parts an envelope or a record gives. `items` holds the six index items.
+#[allow(clippy::too_many_arguments)]
+fn from_parts(
+    seq: u64,
+    frame: &Frame,
+    block_index: u32,
+    record_index: u32,
+    pcap_ts_ns: u64,
+    status: HealthCode,
+    category: Option<u8>,
+    sac: Option<u8>,
+    sic: Option<u8>,
+    tod_s: Option<f64>,
+    items: &Map<String, Json>,
+) -> IndexRow {
+    let (lat, lon) = position(items);
+    IndexRow {
+        seq,
+        frame_index: frame.index,
+        block_index,
+        record_index,
+        frame_file_offset: frame.file_offset,
+        pcap_ts_ns,
+        status,
+        category,
+        sac,
+        sic,
+        tod_s,
+        icao24: item_value(items, "I080", "/raw")
+            .and_then(Json::as_u64)
+            .and_then(|raw| u32::try_from(raw).ok())
+            .filter(|raw| *raw <= MAX_ICAO24),
+        callsign: item_value(items, "I170", "/value")
+            .and_then(Json::as_str)
+            .map(str::trim_end)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        squawk: item_value(items, "I070", "/MODE3A/value")
+            .and_then(Json::as_str)
+            .map(str::to_owned),
+        lat,
+        lon,
+        alt_ft: item_value(items, "I145", "/value")
+            .and_then(Json::as_f64)
+            .map(|flight_level| flight_level * FLIGHT_LEVEL_TO_FEET),
     }
 }
 

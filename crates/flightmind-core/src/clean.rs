@@ -16,7 +16,9 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::block::{decode_block, split_datagram, BlockOutcome, RecordStatus, SplitItem};
+use crate::block::{
+    decode_block, split_datagram, BlockOutcome, RecordOutcome, RecordStatus, SplitItem,
+};
 use crate::envelope::{BlockCtx, Envelope, FrameCtx, HealthStatus, Suppressed};
 use crate::fault::{Fault, FaultCode, Severity};
 use crate::frame::{udp_of, FileHeader, Frame, FrameOutcome, FrameReader, UdpDatagram};
@@ -25,6 +27,7 @@ use crate::index::{partial_paths, IndexError, IndexOutput, IndexRow, IndexWriter
 use crate::sink::envelopes::{partial_path_of, push_line, EnvelopeWriter};
 use crate::sink::faults::is_faults_envelope;
 use crate::sink::pcap_out::PcapOut;
+use crate::spec::ir::RegisteredSpec;
 use crate::spec::overlay::OverlayError;
 use crate::spec::SpecRegistry;
 
@@ -957,15 +960,22 @@ impl<'a> Pipeline<'a> {
                 };
                 for (record_index, outcome) in records.iter().enumerate() {
                     let record_index = u32::try_from(record_index).unwrap_or(u32::MAX);
-                    let envelope = Envelope::from_record(ctx, spec, record_index, outcome);
                     if cat == 21 {
                         state.cat021 = true;
                     }
                     self.counts.records.count(outcome.status);
-                    for fault in &envelope.health.faults {
-                        self.count(fault, state);
+                    if self.needs_envelope(outcome.status) {
+                        let envelope = Envelope::from_record(ctx, spec, record_index, outcome);
+                        for fault in &envelope.health.faults {
+                            self.count(fault, state);
+                        }
+                        self.emit(ctx.frame.frame, &envelope)?;
+                    } else {
+                        for fault in outcome.record.faults.iter().chain(outcome.faults.iter()) {
+                            self.count(fault, state);
+                        }
+                        self.index_record(ctx, spec, record_index, outcome)?;
                     }
-                    self.emit(ctx.frame.frame, &envelope)?;
                 }
             }
         }
@@ -1052,6 +1062,46 @@ impl<'a> Pipeline<'a> {
             .append(row)
             .map_err(|err| index_error(&index.path, err))?;
         bump(&mut self.index_seq);
+        Ok(())
+    }
+
+    /// Whether a record needs its full envelope. faults.jsonl takes only RECOVERED and QUARANTINED
+    /// envelopes (`is_faults_envelope`), so an OK record needs one only for the envelopes file.
+    fn needs_envelope(&self, status: RecordStatus) -> bool {
+        self.sinks.envelopes.is_some()
+            || (self.sinks.faults.is_some() && status != RecordStatus::Ok)
+    }
+
+    /// Appends the index row of a record that needs no envelope. The row equals the one
+    /// `index_row` gives for the envelope of the same record.
+    #[cfg(feature = "index")]
+    fn index_record(
+        &mut self,
+        ctx: &BlockCtx<'_>,
+        spec: &RegisteredSpec,
+        record_index: u32,
+        outcome: &RecordOutcome,
+    ) -> Result<(), PipelineError> {
+        let Some(index) = self.sinks.index.as_mut() else {
+            return Ok(());
+        };
+        let row = IndexRow::from_record(self.index_seq, ctx, spec, record_index, outcome);
+        index
+            .out
+            .append(row)
+            .map_err(|err| index_error(&index.path, err))?;
+        bump(&mut self.index_seq);
+        Ok(())
+    }
+
+    #[cfg(not(feature = "index"))]
+    fn index_record(
+        &mut self,
+        _ctx: &BlockCtx<'_>,
+        _spec: &RegisteredSpec,
+        _record_index: u32,
+        _outcome: &RecordOutcome,
+    ) -> Result<(), PipelineError> {
         Ok(())
     }
 
