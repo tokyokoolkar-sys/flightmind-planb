@@ -39,8 +39,12 @@ const HASH_BUF_BYTES: usize = 1 << 20;
 /// (ADR-001 addendum 8). Envelopes past the cap are counted, not written.
 pub const FRAME_LINE_CAP: u64 = 64;
 
-/// Byte budget of faults.jsonl and of envelopes.ndjson when no budget is given: 1 GiB.
+/// Byte budget of faults.jsonl when no budget is given: 1 GiB.
 pub const DEFAULT_MAX_BYTES: u64 = 1_073_741_824;
+
+/// Byte budget of envelopes.ndjson when no budget is given: 8 GiB (ADR-004). A full hour of a
+/// real recording is about 2.85 GiB.
+pub const DEFAULT_MAX_ENVELOPE_BYTES: u64 = 8_589_934_592;
 
 /// Options for [`run_clean`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,7 +57,7 @@ pub struct CleanOptions {
     pub envelopes: Option<PathBuf>,
     /// Largest size in bytes of faults.jsonl. None means [`DEFAULT_MAX_BYTES`].
     pub max_fault_bytes: Option<u64>,
-    /// Largest size in bytes of envelopes.ndjson. None means [`DEFAULT_MAX_BYTES`].
+    /// Largest size in bytes of envelopes.ndjson. None means [`DEFAULT_MAX_ENVELOPE_BYTES`].
     pub max_envelope_bytes: Option<u64>,
 }
 
@@ -299,7 +303,9 @@ fn run(
 
     let (header, opened) = open(input)?;
     let max_fault_bytes = opts.max_fault_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-    let max_envelope_bytes = opts.max_envelope_bytes.unwrap_or(DEFAULT_MAX_BYTES);
+    let max_envelope_bytes = opts
+        .max_envelope_bytes
+        .unwrap_or(DEFAULT_MAX_ENVELOPE_BYTES);
     let sinks = Sinks::for_clean(&outputs, &header, max_fault_bytes, max_envelope_bytes)?;
     let counts = Counts::new(
         max_fault_bytes,
@@ -446,7 +452,7 @@ impl Counts {
             },
             envelopes_file: max_envelope_bytes.is_some(),
             envelopes_out: EnvelopesOutput {
-                max_bytes: max_envelope_bytes.unwrap_or(DEFAULT_MAX_BYTES),
+                max_bytes: max_envelope_bytes.unwrap_or(DEFAULT_MAX_ENVELOPE_BYTES),
                 ..EnvelopesOutput::default()
             },
             ..Counts::default()

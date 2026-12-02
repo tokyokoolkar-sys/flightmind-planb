@@ -12,6 +12,8 @@ use std::str::FromStr;
 
 use serde_json::Value;
 
+use crate::detect::{squawk_tag, summarize, AircraftTag, TaggedRecord};
+
 /// Longest envelope line accepted, in bytes, not counting the line end.
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// Most keyed records a run may hold. `RunIndex::open` refuses a run that goes over this.
@@ -177,6 +179,10 @@ pub struct RunIndex {
     pub duplicate_refs: u64,
     /// Keyed lines with `health.status` equal to `OK`. Duplicates count each time they appear.
     pub ok_records: u64,
+    /// Tagged records whose aircraft is not in the list: no ICAO24, or no track point.
+    pub tag_records_unlisted: u64,
+    /// Tags of each listed aircraft, keyed by ICAO24. Only aircraft with at least one tag appear.
+    tags: BTreeMap<String, Vec<AircraftTag>>,
 }
 
 impl RunIndex {
@@ -267,6 +273,17 @@ impl RunIndex {
                 .then_with(|| a.icao24.cmp(&b.icao24))
         });
 
+        let mut tags: BTreeMap<String, Vec<AircraftTag>> = BTreeMap::new();
+        let mut tag_records_unlisted = scan.tag_records_unlisted;
+        for (icao24, tagged) in scan.tags {
+            if aircraft.iter().any(|plane| plane.icao24 == icao24) {
+                tags.insert(icao24, summarize(tagged));
+            } else {
+                let count = u64::try_from(tagged.len()).unwrap_or(u64::MAX);
+                tag_records_unlisted = tag_records_unlisted.saturating_add(count);
+            }
+        }
+
         Ok(RunIndex {
             recording: scan.recording.unwrap_or_default(),
             envelopes_path,
@@ -275,6 +292,8 @@ impl RunIndex {
             budget_reached_at_frame,
             duplicate_refs,
             ok_records: scan.ok_records,
+            tag_records_unlisted,
+            tags,
         })
     }
 
@@ -322,6 +341,20 @@ impl RunIndex {
     pub fn aircraft(&self, icao24: &str) -> Option<&Aircraft> {
         self.aircraft.iter().find(|plane| plane.icao24 == icao24)
     }
+
+    /// Returns the tags of the aircraft with this lowercase 6-digit ICAO address, in kind order.
+    /// Returns an empty slice when the aircraft has no tags or is not in the list.
+    pub fn tags_of(&self, icao24: &str) -> &[AircraftTag] {
+        match self.tags.get(icao24) {
+            Some(tags) => tags.as_slice(),
+            None => &[],
+        }
+    }
+
+    /// Returns how many listed aircraft have at least one tag.
+    pub fn tagged_aircraft(&self) -> usize {
+        self.tags.len()
+    }
 }
 
 /// Accumulates the index while the envelope file is scanned line by line.
@@ -331,6 +364,11 @@ struct Scan {
     records: Vec<(RecordKey, u64)>,
     ok_records: u64,
     aircraft: BTreeMap<String, Aircraft>,
+    /// Tagged records by ICAO24, in file order. Duplicate lines are kept here and dropped later by
+    /// `summarize`.
+    tags: BTreeMap<String, Vec<TaggedRecord>>,
+    /// Tagged lines with no ICAO24. Duplicate lines count each time, as `ok_records` does.
+    tag_records_unlisted: u64,
 }
 
 impl Scan {
@@ -360,8 +398,47 @@ impl Scan {
         if is_ok && is_cat21 {
             add_track(&mut self.aircraft, value, key);
         }
+        let status = value.pointer("/health/status").and_then(Value::as_str);
+        if is_cat21 && matches!(status, Some("OK" | "RECOVERED")) {
+            self.add_tag(value, key);
+        }
         Ok(())
     }
+
+    /// Tags one category 21 line whose squawk is 7500, 7600 or 7700. The tag goes to the aircraft
+    /// named by its ICAO24, whether or not the aircraft has a track point. A line with no ICAO24
+    /// counts in `tag_records_unlisted`.
+    fn add_tag(&mut self, value: &Value, key: RecordKey) {
+        let Some(kind) = value
+            .pointer("/asterix/items/I070/MODE3A/value")
+            .and_then(Value::as_str)
+            .and_then(squawk_tag)
+        else {
+            return;
+        };
+        let Some(icao24) = icao24_of(value) else {
+            self.tag_records_unlisted = self.tag_records_unlisted.saturating_add(1);
+            return;
+        };
+        let tod_s = value
+            .pointer("/asterix/tod_seconds")
+            .and_then(Value::as_f64);
+        self.tags
+            .entry(icao24)
+            .or_default()
+            .push(TaggedRecord { kind, key, tod_s });
+    }
+}
+
+/// Reads the ICAO24 of a line from I080 `raw`, as 6 lowercase hex digits. Returns `None` when the
+/// value is missing, not a number, or over 24 bits.
+fn icao24_of(value: &Value) -> Option<String> {
+    value
+        .pointer("/asterix/items/I080/raw")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v <= MAX_ICAO24)
+        .map(|v| format!("{v:06x}"))
 }
 
 /// Reads the record key and the source file from a line's provenance. Returns `None` when the
@@ -409,13 +486,7 @@ fn record_key(value: &Value, line_number: u64) -> Result<Option<(RecordKey, Stri
 /// A point creates its aircraft. A line with no position only updates the callsign of an
 /// aircraft that already exists.
 fn add_track(aircraft: &mut BTreeMap<String, Aircraft>, value: &Value, key: RecordKey) {
-    let Some(icao24) = value
-        .pointer("/asterix/items/I080/raw")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .filter(|v| *v <= MAX_ICAO24)
-        .map(|v| format!("{v:06x}"))
-    else {
+    let Some(icao24) = icao24_of(value) else {
         return;
     };
     let callsign = value

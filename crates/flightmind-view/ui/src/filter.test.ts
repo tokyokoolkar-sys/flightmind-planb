@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { filterAircraft, matchesAircraft } from "./filter";
+import type { TagId } from "./api";
+import { filterAircraft, filterByTags, matchesAircraft, tagTotals } from "./filter";
 
 const ABC123 = { icao24: "4840d6", callsign: "KLM1023" };
 const NO_CALLSIGN = { icao24: "3c6444", callsign: null };
@@ -50,5 +51,42 @@ describe("filterAircraft", () => {
 
   it("returns an empty list for an empty input list", () => {
     expect(filterAircraft([], "klm")).toEqual([]);
+  });
+});
+
+describe("filterByTags", () => {
+  const SQUAWK_7500 = { tag: "squawk_7500" as const };
+  const SQUAWK_7700 = { tag: "squawk_7700" as const };
+  const list = [
+    { icao24: "aaaaaa", tags: [SQUAWK_7700] },
+    { icao24: "bbbbbb", tags: [] },
+    { icao24: "cccccc", tags: [SQUAWK_7500] },
+    { icao24: "dddddd", tags: [SQUAWK_7500, SQUAWK_7700] },
+  ];
+
+  it("keeps every aircraft when no tag is selected", () => {
+    expect(filterByTags(list, new Set<TagId>()).map((a) => a.icao24)).toEqual(["aaaaaa", "bbbbbb", "cccccc", "dddddd"]);
+  });
+
+  it("keeps only the aircraft that carry the selected tag", () => {
+    expect(filterByTags(list, new Set<TagId>(["squawk_7500"])).map((a) => a.icao24)).toEqual(["cccccc", "dddddd"]);
+  });
+
+  it("keeps an aircraft that carries any of the selected tags", () => {
+    expect(filterByTags(list, new Set<TagId>(["squawk_7500", "squawk_7700"])).map((a) => a.icao24)).toEqual([
+      "aaaaaa",
+      "cccccc",
+      "dddddd",
+    ]);
+  });
+
+  it("keeps the original order of the matches", () => {
+    expect(filterByTags(list, new Set<TagId>(["squawk_7700"])).map((a) => a.icao24)).toEqual(["aaaaaa", "dddddd"]);
+  });
+});
+
+describe("tagTotals", () => {
+  it("returns an empty list when no aircraft is tagged", () => {
+    expect(tagTotals([{ tags: [] }, { tags: [] }])).toEqual([]);
   });
 });

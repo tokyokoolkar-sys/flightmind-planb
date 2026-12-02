@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::claude::{ApiKey, ClaudeClient};
+use crate::detect::AircraftTag;
 use crate::evidence::{error_answer, render, AskAnswer};
 use crate::index::{Aircraft, RawRef, RunIndex};
 use crate::prompt::{build_context, thin};
@@ -120,18 +121,22 @@ impl Session {
             "budget_reached_at_frame": index.budget_reached_at_frame,
             "duplicate_refs": index.duplicate_refs,
             "key_present": self.key_present(),
+            "tagged_aircraft": index.tagged_aircraft(),
+            "tag_records_unlisted": index.tag_records_unlisted,
         })
     }
 
-    /// One entry per aircraft, in the index's order.
+    /// One entry per aircraft. Aircraft with at least one tag come first, then the rest. Each group
+    /// keeps the index's order (most points first, then ICAO24).
     pub fn aircraft_list(&self) -> Value {
-        let entries: Vec<Value> = self
+        let entries: Vec<(bool, Value)> = self
             .index
             .aircraft
             .iter()
             .map(|plane| {
                 let (min_alt, max_alt) = altitude_range(plane);
-                json!({
+                let tags = self.index.tags_of(&plane.icao24);
+                let entry = json!({
                     "icao24": plane.icao24,
                     "callsign": plane.callsign,
                     "points": plane.points.len(),
@@ -139,10 +144,23 @@ impl Session {
                     "last_tod": plane.points.last().and_then(|p| p.tod_s),
                     "min_alt_ft": min_alt,
                     "max_alt_ft": max_alt,
-                })
+                    "tags": tags
+                        .iter()
+                        .map(|tag| tag_json(&self.index.recording, tag))
+                        .collect::<Vec<Value>>(),
+                });
+                (!tags.is_empty(), entry)
             })
             .collect();
-        Value::Array(entries)
+        let (tagged, untagged): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|(has_tag, _)| *has_tag);
+        Value::Array(
+            tagged
+                .into_iter()
+                .chain(untagged)
+                .map(|(_, entry)| entry)
+                .collect(),
+        )
     }
 
     /// The track of one aircraft, thinned to at most [`TRACK_RESPONSE_POINTS`] plus extremes.
@@ -236,6 +254,28 @@ impl Session {
         };
         encode(&answer)
     }
+}
+
+/// The JSON form of one aircraft tag. Each raw_ref is built from `recording` and the record key.
+fn tag_json(recording: &str, tag: &AircraftTag) -> Value {
+    let raw_ref = |key| {
+        RawRef {
+            recording: recording.to_owned(),
+            key,
+        }
+        .to_string()
+    };
+    json!({
+        "tag": tag.kind.id(),
+        "code": tag.kind.code(),
+        "label": tag.kind.label(),
+        "meaning": tag.kind.meaning(),
+        "records": tag.records,
+        "first_raw_ref": raw_ref(tag.first),
+        "first_tod": tag.first_tod_s,
+        "last_raw_ref": raw_ref(tag.last),
+        "last_tod": tag.last_tod_s,
+    })
 }
 
 /// The JSON form of an answer. Fails with 500 when the answer cannot be encoded.

@@ -1,18 +1,33 @@
-import type { AircraftSummary } from "./api";
+import type { AircraftSummary, TagId } from "./api";
+import type { TagTotal } from "./filter";
 import { formatTimeOfDay } from "./time";
 
 interface Props {
   /** Every aircraft in the run. */
   aircraft: AircraftSummary[];
-  /** The aircraft that pass the text filter, in the same order. */
+  /** The aircraft that pass the text and tag filters, in the same order. */
   visible: AircraftSummary[];
   filter: string;
   onFilterChange: (value: string) => void;
+  /** Tags on the aircraft in the run, with counts. The tag filter is hidden when this is empty. */
+  totals: TagTotal[];
+  selectedTags: ReadonlySet<TagId>;
+  onToggleTag: (tag: TagId) => void;
   selectedIcao24: string | null;
   onSelect: (icao24: string) => void;
 }
 
-export function AircraftList({ aircraft, visible, filter, onFilterChange, selectedIcao24, onSelect }: Props) {
+export function AircraftList({
+  aircraft,
+  visible,
+  filter,
+  onFilterChange,
+  totals,
+  selectedTags,
+  onToggleTag,
+  selectedIcao24,
+  onSelect,
+}: Props) {
   return (
     <div className="list">
       <input
@@ -23,6 +38,21 @@ export function AircraftList({ aircraft, visible, filter, onFilterChange, select
         value={filter}
         onChange={(event) => onFilterChange(event.target.value)}
       />
+      {totals.length > 0 && (
+        <div className="tag-filter" role="group" aria-label="Filter by tag">
+          {totals.map((total) => (
+            <button
+              key={total.tag}
+              type="button"
+              className="tag-toggle"
+              aria-pressed={selectedTags.has(total.tag)}
+              onClick={() => onToggleTag(total.tag)}
+            >
+              {total.label} ({total.aircraft})
+            </button>
+          ))}
+        </div>
+      )}
       <p className="list-count">
         {visible.length} of {aircraft.length} aircraft
       </p>
@@ -50,6 +80,15 @@ export function AircraftList({ aircraft, visible, filter, onFilterChange, select
                   {" · "}
                   {plane.points} {plane.points === 1 ? "point" : "points"}
                 </span>
+                {plane.tags.map((tag) => (
+                  <span
+                    key={tag.tag}
+                    className="tag-chip"
+                    title={`Mode 3/A code ${tag.code}, ${tag.meaning} (I070)`}
+                  >
+                    {tag.label} · {tag.records} {tag.records === 1 ? "record" : "records"}
+                  </span>
+                ))}
               </button>
             </li>
           );

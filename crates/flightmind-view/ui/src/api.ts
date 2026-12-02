@@ -12,6 +12,22 @@ export interface RunSummary {
   budget_reached_at_frame: number | null;
   duplicate_refs: number;
   key_present: boolean;
+  tagged_aircraft: number;
+  tag_records_unlisted: number;
+}
+
+export type TagId = "squawk_7500" | "squawk_7600" | "squawk_7700";
+
+export interface AircraftTag {
+  tag: TagId;
+  code: string;
+  label: string;
+  meaning: string;
+  records: number;
+  first_raw_ref: string;
+  first_tod: number | null;
+  last_raw_ref: string;
+  last_tod: number | null;
 }
 
 export interface AircraftSummary {
@@ -22,6 +38,7 @@ export interface AircraftSummary {
   last_tod: number | null;
   min_alt_ft: number | null;
   max_alt_ft: number | null;
+  tags: AircraftTag[];
 }
 
 export interface TrackPoint {

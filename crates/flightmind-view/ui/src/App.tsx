@@ -1,8 +1,16 @@
 import { useEffect, useState } from "react";
 import { AircraftList } from "./AircraftList";
-import { createApi, messageOf, type Api, type AircraftSummary, type RunSummary, type Track } from "./api";
+import {
+  createApi,
+  messageOf,
+  type Api,
+  type AircraftSummary,
+  type RunSummary,
+  type TagId,
+  type Track,
+} from "./api";
 import { AskPill } from "./AskPill";
-import { filterAircraft } from "./filter";
+import { filterAircraft, filterByTags, tagTotals } from "./filter";
 import { MapView } from "./MapView";
 import { RecordDialog } from "./RecordDialog";
 
@@ -37,6 +45,7 @@ export function Viewer({ api }: { api: Api }) {
   const [run, setRun] = useState<Load<RunSummary>>({ status: "loading" });
   const [aircraft, setAircraft] = useState<Load<AircraftSummary[]>>({ status: "loading" });
   const [filter, setFilter] = useState("");
+  const [tagFilter, setTagFilter] = useState<ReadonlySet<TagId>>(new Set());
   const [request, setRequest] = useState<TrackRequest | null>(null);
   const [track, setTrack] = useState<TrackState>({ status: "idle" });
   const [recordRef, setRecordRef] = useState<string | null>(null);
@@ -87,6 +96,16 @@ export function Viewer({ api }: { api: Api }) {
     setRequest((previous) => ({ icao24, seq: (previous?.seq ?? 0) + 1 }));
   }
 
+  // A new Set on every toggle, so the state changes identity and React re-renders.
+  function toggleTag(tag: TagId) {
+    setTagFilter((previous) => {
+      const next = new Set(previous);
+      if (next.has(tag)) next.delete(tag);
+      else next.add(tag);
+      return next;
+    });
+  }
+
   const selectedIcao24 = request?.icao24 ?? null;
   const selectedAircraft =
     aircraft.status === "ready" ? (aircraft.value.find((item) => item.icao24 === selectedIcao24) ?? null) : null;
@@ -107,6 +126,12 @@ export function Viewer({ api }: { api: Api }) {
           envelopes.ndjson stops at frame {run.value.budget_reached_at_frame} (byte budget)
         </p>
       )}
+      {run.status === "ready" && run.value.tag_records_unlisted > 0 && (
+        <p className="banner" role="status">
+          {run.value.tag_records_unlisted} emergency squawk records belong to no aircraft in the list (no ICAO24 or no
+          position)
+        </p>
+      )}
 
       <div className="body">
         <aside className="side">
@@ -119,9 +144,12 @@ export function Viewer({ api }: { api: Api }) {
           {aircraft.status === "ready" && (
             <AircraftList
               aircraft={aircraft.value}
-              visible={filterAircraft(aircraft.value, filter)}
+              visible={filterByTags(filterAircraft(aircraft.value, filter), tagFilter)}
               filter={filter}
               onFilterChange={setFilter}
+              totals={tagTotals(aircraft.value)}
+              selectedTags={tagFilter}
+              onToggleTag={toggleTag}
               selectedIcao24={selectedIcao24}
               onSelect={selectAircraft}
             />

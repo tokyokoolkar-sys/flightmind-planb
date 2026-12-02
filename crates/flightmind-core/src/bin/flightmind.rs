@@ -47,7 +47,7 @@ enum Command {
         /// Largest size of faults.jsonl in bytes. Default 1073741824 (1 GB).
         #[arg(long, value_name = "BYTES")]
         max_fault_bytes: Option<u64>,
-        /// Largest size of envelopes.ndjson in bytes. Default 1073741824 (1 GB).
+        /// Largest size of envelopes.ndjson in bytes. Default 8589934592 (8 GiB).
         #[arg(long, value_name = "BYTES")]
         max_envelope_bytes: Option<u64>,
     },
@@ -77,7 +77,7 @@ enum Command {
         /// Largest size of faults.jsonl in bytes. Default 1073741824 (1 GB).
         #[arg(long, value_name = "BYTES")]
         max_fault_bytes: Option<u64>,
-        /// Largest size of envelopes.ndjson in bytes. Default 1073741824 (1 GB).
+        /// Largest size of envelopes.ndjson in bytes. Default 8589934592 (8 GiB).
         #[arg(long, value_name = "BYTES")]
         max_envelope_bytes: Option<u64>,
     },

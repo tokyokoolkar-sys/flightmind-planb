@@ -9,6 +9,7 @@
     clippy::arithmetic_side_effects
 )]
 pub mod claude;
+pub mod detect;
 pub mod evidence;
 pub mod index;
 pub mod prompt;

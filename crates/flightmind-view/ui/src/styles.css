@@ -6,6 +6,7 @@
   --accent: #1d4ed8;
   --warn-bg: #fff4d6;
   --error: #b42318;
+  --alert-bg: #fdecea;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--ink);
   background: #ffffff;
@@ -410,4 +411,33 @@ body,
   font-size: 12px;
   word-break: break-all;
   cursor: pointer;
+}
+
+.tag-filter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tag-toggle,
+.tag-chip {
+  display: inline-block;
+  color: var(--error);
+  background: var(--alert-bg);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.tag-chip {
+  margin-top: 4px;
+}
+
+.tag-toggle {
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.tag-toggle[aria-pressed="true"] {
+  border-color: var(--error);
 }
