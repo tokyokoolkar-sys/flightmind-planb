@@ -5,6 +5,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 use ureq::Agent;
 
 use crate::evidence::answer_schema;
@@ -165,9 +166,16 @@ impl ClaudeClient {
                 "format": {"type": "json_schema", "schema": answer_schema()}
             }
         });
+        // ureq must be told to use native-tls and the platform roots. Without this, an https
+        // request panics (the default provider, rustls, is not compiled in).
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
         let config = Agent::config_builder()
             .timeout_global(Some(self.timeout))
             .http_status_as_error(false)
+            .tls_config(tls)
             .build();
         let agent = Agent::new_with_config(config);
         let url = format!("{}/v1/messages", self.base_url);
