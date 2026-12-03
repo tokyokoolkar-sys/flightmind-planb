@@ -1546,6 +1546,48 @@ fn work_frame(cfg: &WorkCfg<'_>, frame: &Frame) -> Result<FrameOut, String> {
     Ok(work.out)
 }
 
+/// The envelope lines of one frame, as `clean --envelopes` writes them (record envelopes and fault envelopes). Each line is returned without its line end.
+pub fn frame_envelope_lines(
+    registry: &SpecRegistry,
+    source: &str,
+    linktype: i32,
+    frame: &Frame,
+) -> Result<Vec<Vec<u8>>, String> {
+    let cfg = WorkCfg {
+        registry,
+        source,
+        linktype,
+        envelopes: true,
+        faults: false,
+        #[cfg(feature = "index")]
+        index: false,
+    };
+    let out = work_frame(&cfg, frame)?;
+    let mut lines = Vec::with_capacity(out.lines.len());
+    let mut start: usize = 0;
+    for meta in &out.lines {
+        let end = start.checked_add(meta.len).ok_or_else(|| {
+            format!(
+                "envelope line at byte {start} of length {} overflows",
+                meta.len
+            )
+        })?;
+        let line = out.bytes.get(start..end).ok_or_else(|| {
+            format!(
+                "envelope line {start}..{end} is past the {} serialised bytes of its frame",
+                out.bytes.len()
+            )
+        })?;
+        // `push_line` ends every line with a newline. The caller gets the line without it.
+        let body = line
+            .strip_suffix(b"\n")
+            .ok_or_else(|| format!("envelope line {start}..{end} has no line end"))?;
+        lines.push(body.to_vec());
+        start = end;
+    }
+    Ok(lines)
+}
+
 impl RecordsByStatus {
     fn count(&mut self, status: RecordStatus) {
         match status {
@@ -1619,6 +1661,11 @@ fn spec_rev_of(registry: &SpecRegistry) -> String {
         .get(21)
         .map(|spec| spec.spec_rev.clone())
         .unwrap_or_default()
+}
+
+/// The spec revision of the registry, as recorded in `index_meta.spec_rev`.
+pub fn spec_rev(registry: &SpecRegistry) -> String {
+    spec_rev_of(registry)
 }
 
 /// Checks the frame cap and byte budget counts of both outputs against each other.

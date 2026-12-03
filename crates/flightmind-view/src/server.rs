@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::claude::{ApiKey, ClaudeClient};
-use crate::index::RunIndex;
 use crate::session::{AskLimiter, Failure, Session};
+use crate::store::Backend;
 
 /// Largest request body accepted for a question, in bytes.
 const MAX_BODY_BYTES: usize = 4096;
@@ -36,7 +36,7 @@ pub struct ViewState {
 impl ViewState {
     /// State for a server bound to 127.0.0.1 on `port`, serving the UI from `ui_dir`.
     pub fn new(
-        index: RunIndex,
+        backend: impl Into<Backend>,
         token: String,
         port: u16,
         ui_dir: PathBuf,
@@ -44,7 +44,7 @@ impl ViewState {
         client: ClaudeClient,
     ) -> ViewState {
         ViewState {
-            session: Session::new(index, key, client),
+            session: Session::new(backend, key, client),
             limiter: AskLimiter::new(),
             token,
             host: format!("127.0.0.1:{port}"),

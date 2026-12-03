@@ -15,5 +15,7 @@ pub mod index;
 pub mod prompt;
 pub mod server;
 pub mod session;
+pub mod store;
 
 pub use index::{Aircraft, RawRef, RecordKey, RunIndex, TrackPoint, ViewError};
+pub use store::{open_run, Backend, IndexStore};
