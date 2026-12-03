@@ -317,12 +317,36 @@ fn unspecified_asterix() -> Asterix {
     }
 }
 
-fn health_status(status: RecordStatus) -> HealthStatus {
+pub(crate) fn health_status(status: RecordStatus) -> HealthStatus {
     match status {
         RecordStatus::Ok => HealthStatus::Ok,
         RecordStatus::Recovered => HealthStatus::Recovered,
         RecordStatus::Quarantined => HealthStatus::Quarantined,
     }
+}
+
+/// The `asterix.items` entries the index row reads: I080, I170, I070, I131, I130 and I145.
+/// Each entry is built by the same code as `from_record`, so the values are identical. Names
+/// that are not in the list are skipped. A name that occurs twice keeps its last entry, as
+/// `object` does.
+#[cfg(feature = "index")]
+pub(crate) fn index_items(spec: &RegisteredSpec, record: &Record) -> Map<String, Json> {
+    const INDEX_ITEMS: [&str; 6] = ["080", "170", "070", "131", "130", "145"];
+    let scope = Scope {
+        record,
+        faults: &record.faults,
+        re: spec.re.as_ref(),
+    };
+    let mut items = Map::new();
+    for (name, value) in &record.items {
+        if !INDEX_ITEMS.contains(&name.as_str()) {
+            continue;
+        }
+        let variation = slot_variation(&spec.spec.slots, name);
+        let child_path = join_path("", name);
+        items.insert(key_of(name), node(value, variation, &child_path, &scope));
+    }
+    items
 }
 
 /// The record's faults in decode order, then the faults the block added. Each one gets a

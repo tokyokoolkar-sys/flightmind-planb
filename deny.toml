@@ -33,3 +33,11 @@ allow = ["MPL-2.0"]
 [[licenses.exceptions]]
 name = "target-lexicon"
 allow = ["Apache-2.0 WITH LLVM-exception"]
+# tiny-keccak comes in through duckdb (arrow, ahash) and ships in flightmind.exe.
+[[licenses.exceptions]]
+name = "tiny-keccak"
+allow = ["CC0-1.0"]
+# webpki-roots comes in only through a build script (libduckdb-sys to ureq). It ships no code.
+[[licenses.exceptions]]
+name = "webpki-roots"
+allow = ["CDLA-Permissive-2.0"]

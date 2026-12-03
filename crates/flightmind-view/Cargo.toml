@@ -12,6 +12,9 @@ thiserror = "2"
 tiny_http = "0.12"
 ureq = { version = "3.5", default-features = false, features = ["json", "native-tls-no-default"] }
 
+[dev-dependencies]
+flightmind-core = { path = "../flightmind-core", features = ["index"] }
+
 [[bin]]
 name = "flightmind-view-serve"
 path = "src/bin/flightmind-view.rs"
