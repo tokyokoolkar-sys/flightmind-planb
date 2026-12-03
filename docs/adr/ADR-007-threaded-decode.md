@@ -1,7 +1,7 @@
 # ADR-007: threaded decoding for clean and extract (--threads)
 
 Status: accepted on branch `threaded-decode`. Gated by opus-gate: PASS (no blocking findings).
-Not merged to `main`.
+Merged to `main` in PR #1 (merge commit `2cc2ef7`, 2026-12-03).
 Date: 2026-12-03.
 Decision: Kool, "OK for all" (2026-12-03), on the intent "parallel decoding, output in frame
 order, behind --threads". Design: opus-architect, saved as `fm-run\p3\opus-P-design-2026-12-03.md`
@@ -89,7 +89,7 @@ From the gate (not blocking):
 Open decisions:
 - Design O (index writer on its own thread): not built. Needed only if the writer becomes the
   limit at a higher thread count.
-- The DuckDB bundled licence choice (mbedtls and zstd): not decided.
+- The DuckDB bundled licence choice: decided 2026-12-03 (mbedtls Apache-2.0, zstd BSD-3-Clause). See `THIRD_PARTY_NOTICES.md`.
 - The viewer's record limit (`MAX_RECORDS`, 5,000,000 keyed records) still applies to the viewer.
 
 ## Not verified
