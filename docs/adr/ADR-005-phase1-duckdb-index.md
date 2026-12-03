@@ -1,7 +1,7 @@
 # ADR-005: Phase 1 track index in DuckDB
 
-Status: Phase 1 checkpoint, committed to branch `phase1-duckdb-index`. Not merged to `main`.
-The licence step of CI fails until the two licence exceptions under "Open" are approved.
+Status: Phase 1 checkpoint. Merged to `main` in PR #1 (merge commit `2cc2ef7`, 2026-12-03).
+The two licence exceptions (items 1 and 2 under "Open") are in `deny.toml` and on `main`.
 Date: 2026-12-03.
 Decisions: Kool. Designs: opus-architect.
 
@@ -74,13 +74,13 @@ The design text for these was not saved either. Source: conversation record.
 
 ## Open
 
-1. Licence exception for `tiny-keccak` 2.0.2, licence CC0-1.0. It ships in `flightmind.exe`,
-   through DuckDB's Arrow dependency. Needs Kool's yes.
-2. Licence exception for `webpki-roots` 1.0.12, licence CDLA-Permissive-2.0. It comes only
-   through a build script (`libduckdb-sys` to `ureq`). Needs Kool's yes.
-3. DuckDB bundled licence election. The bundled sources offer mbedtls (Apache-2.0 OR
-   GPL-2.0-or-later) and zstd (BSD-3-Clause OR GPL-2.0). Opus recommends Apache-2.0 and
-   BSD-3-Clause. Needs Kool's choice.
+1. Resolved. Licence exception for `tiny-keccak` 2.0.2, licence CC0-1.0. It ships in
+   `flightmind.exe`, through DuckDB's Arrow dependency. Approved by Kool on 2026-12-03.
+2. Resolved. Licence exception for `webpki-roots` 1.0.12, licence CDLA-Permissive-2.0. It comes
+   only through a build script (`libduckdb-sys` to `ureq`). Approved by Kool on 2026-12-03.
+3. Resolved 2026-12-03. DuckDB bundled licence: mbedtls under Apache-2.0, as Kool chose. zstd
+   under BSD-3-Clause, the only non-GPL option in its source header. Recorded in
+   `THIRD_PARTY_NOTICES.md`.
 4. Priority order for Plan B. Work Order 1 (2026-12-01) ranks correctness, RAM ceiling,
    simplicity, then speed. The team note `Speed Priority` ranks speed first. Needs Kool's
    decision.

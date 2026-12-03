@@ -1,7 +1,7 @@
 # ADR-006: index rows without an envelope for OK records (A2)
 
 Status: accepted on branch `a2-direct-index-rows` (commit `bc70fad`). Gated by opus-gate: PASS.
-Not merged to `main`.
+Merged to `main` in PR #1 (merge commit `2cc2ef7`, 2026-12-03).
 Date: 2026-12-03.
 Decision: Kool ("Yes", building A2 on a new branch). Design: opus-architect (saved as
 `fm-run\p2\opus-a2-2026-12-03.md`, not in the repo).
@@ -52,9 +52,9 @@ indexed run. The index row needs only a few fields from the envelope.
 
 ## Open
 
-- Threaded decoding (P) and the `--threads` flag: not built.
+- Threaded decoding (P) and the `--threads` flag: built, see ADR-007.
 - Licence exceptions for CC0-1.0 (`tiny-keccak`) and CDLA-Permissive-2.0 (`webpki-roots`):
-  needed before a pull request to `main` passes CI.
+  resolved, in `deny.toml`, merged with PR #1.
 - The viewer refuses runs with more than 5,000,000 keyed records (`MAX_RECORDS`).
 - The 2.2 GiB indexed re-check on this code: see the Plan B note for the result.
 

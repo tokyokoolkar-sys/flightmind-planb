@@ -65,7 +65,7 @@ Rust crates pulled in by duckdb that cargo-deny reports under an exception in de
 - tiny-keccak 2.0.2, CC0-1.0 (public domain dedication). Comes in through ahash and arrow-array. It is linked into flightmind.exe.
 - webpki-roots 1.0.12, CDLA-Permissive-2.0. Used only by a build script (libduckdb-sys to ureq). No code of it ships.
 
-Two of them are dual-licensed in their source headers, and the licence is not yet chosen for this project:
-- mbedtls: "SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later".
-- zstd: "BSD-style license ... and the GPLv2 ... You may select, at your option, one of the above-listed licenses."
-No GPL, LGPL or AGPL licence text is in the source. Choose the Apache-2.0 or BSD-3-Clause option before release.
+Two of them are dual-licensed in their source headers. This project takes the permissive option of each and not the GPL option:
+- mbedtls: Apache-2.0. The source header reads "SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later". Chosen by Kool on 2026-12-03.
+- zstd: BSD-3-Clause. The source header reads "BSD-style license ... and the GPLv2 ... You may select, at your option, one of the above-listed licenses". BSD-3-Clause is the only option in that header that is not GPL.
+No GPL, LGPL or AGPL licence text is in the source.
