@@ -1,5 +1,7 @@
-//! `flightmind-view-serve <RUN_DIR> [--port N] [--ui-dir DIR]`: serves the trajectory view for one run
-//! folder written by `flightmind clean` or `flightmind extract` (ADR-002 step 4).
+//! `flightmind-view-serve <RUN_DIR> [--recording PCAP] [--port N] [--ui-dir DIR]`: serves the
+//! trajectory view for one run folder written by `flightmind clean` or `flightmind extract`
+//! (ADR-002 step 4). A run folder with only `index.duckdb` needs `--recording` with the recording
+//! file the run was made from, to show records.
 #![forbid(unsafe_code)]
 #![deny(
     clippy::indexing_slicing,
@@ -14,11 +16,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use flightmind_view::claude::{api_key_from_env, ClaudeClient};
-use flightmind_view::index::RunIndex;
 use flightmind_view::server::{serve, ViewState};
+use flightmind_view::store::open_run;
 
 /// Usage line, printed on a usage error and by `--help`.
-const USAGE: &str = "usage: flightmind-view-serve <RUN_DIR> [--port N] [--ui-dir DIR]";
+const USAGE: &str =
+    "usage: flightmind-view-serve <RUN_DIR> [--recording PCAP] [--port N] [--ui-dir DIR]";
 
 fn main() -> ExitCode {
     match run() {
@@ -33,8 +36,10 @@ fn main() -> ExitCode {
 /// Parses the arguments, opens the run, and serves it until the process stops.
 fn run() -> Result<(), String> {
     let mut run_dir: Option<PathBuf> = None;
+    let mut recording: Option<PathBuf> = None;
     let mut port: u16 = 0;
     let mut ui_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/dist"));
+
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -47,6 +52,10 @@ fn run() -> Result<(), String> {
             "--ui-dir" => {
                 let value = args.next().ok_or("--ui-dir needs a folder")?;
                 ui_dir = PathBuf::from(value);
+            }
+            "--recording" => {
+                let value = args.next().ok_or("--recording needs a file")?;
+                recording = Some(PathBuf::from(value));
             }
             "--help" | "-h" => {
                 println!("{USAGE}");
@@ -63,13 +72,19 @@ fn run() -> Result<(), String> {
     }
     let run_dir = run_dir.ok_or_else(|| USAGE.to_string())?;
 
-    let index = RunIndex::open(&run_dir).map_err(|err| err.to_string())?;
+    let backend = open_run(&run_dir, recording.as_deref()).map_err(|err| err.to_string())?;
+    if let Some(source) = backend.needs_recording() {
+        eprintln!(
+            "flightmind-view-serve: records need the recording file {source}; start with --recording <PCAP>"
+        );
+    }
     let key = api_key_from_env();
     if key.is_none() {
         eprintln!(
             "flightmind-view-serve: ANTHROPIC_API_KEY is not set; questions will return an error"
         );
     }
+
     let token = session_token()?;
     let server = tiny_http::Server::http(("127.0.0.1", port)).map_err(|err| err.to_string())?;
     let bound = server
@@ -77,8 +92,9 @@ fn run() -> Result<(), String> {
         .to_ip()
         .map(|addr| addr.port())
         .ok_or_else(|| "the server has no IP port".to_string())?;
+
     let state = Arc::new(ViewState::new(
-        index,
+        backend,
         token.clone(),
         bound,
         ui_dir,

@@ -15,6 +15,7 @@ pub mod clean;
 pub mod codec;
 pub mod envelope;
 pub mod fault;
+pub mod fetch;
 pub mod flat;
 pub mod frame;
 #[cfg(feature = "index")]

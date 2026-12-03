@@ -38,6 +38,10 @@ pub enum ViewError {
         /// Path of the unreadable `run.json`.
         path: PathBuf,
     },
+    /// `run.json` is valid JSON but a value the viewer needs is missing or unusable. The text names
+    /// the value.
+    #[error("{0}")]
+    RunFile(String),
     /// An envelope line is not valid JSON, is over 1 MiB, or has a malformed provenance field.
     /// `line_number` is 1-based. `read_line` cannot know the line number, so it reports 0.
     #[error("envelopes.ndjson line {line_number} is not valid JSON, is over 1 MiB, or has a malformed provenance field")]
@@ -59,6 +63,21 @@ pub enum ViewError {
     /// The text is not a valid raw_ref in the form `recording:frame.block.record`.
     #[error("not a valid raw_ref: {0}")]
     BadRawRef(String),
+    /// The run folder holds neither `index.duckdb` nor `envelopes.ndjson`. `dir` is the folder.
+    #[error("{}: neither index.duckdb nor envelopes.ndjson was found", dir.display())]
+    NoRun {
+        /// The run folder that was opened.
+        dir: PathBuf,
+    },
+    /// `index.duckdb` does not match the counts in `run.json` of the same folder.
+    #[error("index.duckdb does not belong to this run")]
+    IndexMismatch,
+    /// The track index could not be opened or read. The text is the index error.
+    #[error("{0}")]
+    Index(String),
+    /// The recording file could not be linked to the run. The text says why.
+    #[error("{0}")]
+    Recording(String),
     /// Reading a file failed.
     #[error("could not read the run folder: {0}")]
     Io(#[from] io::Error),

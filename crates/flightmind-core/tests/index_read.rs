@@ -9,13 +9,14 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use duckdb::Connection;
-use flightmind_core::index::read::{PageFilter, TrackIndex};
+use flightmind_core::index::read::{PageFilter, SpanRef, SquawkFirst, TagSpan, TrackIndex};
 use flightmind_core::index::{HealthCode, IndexError, IndexRow, IndexWriter};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -385,5 +386,378 @@ fn open_missing_path_says_no_index_file() -> TestResult {
         }
         other => return Err(format!("expected IndexError::Db, got {other:?}").into()),
     }
+    Ok(())
+}
+
+/// Aircraft 0x3FF, then aircraft 0x400 with 50 points, interleaved by seq. Aircraft 0x400 has its
+/// lowest altitude first at its point 7 and its highest first at its point 4 (both are ties), a
+/// missing altitude at point 3 and a NaN altitude at point 9. Frame index is the seq, and every
+/// record has record index 0, so each record has its own key.
+fn thin_rows() -> Vec<IndexRow> {
+    let mut rows = Vec::new();
+    let mut k: u64 = 0;
+    for seq in 0..60_u64 {
+        let mut row = sample_row(seq);
+        row.status = HealthCode::Ok;
+        row.category = Some(21);
+        row.squawk = Some("1200".to_owned());
+        row.frame_index = seq;
+        row.block_index = 0;
+        row.record_index = 0;
+        row.tod_s = Some(seq as f64);
+        row.lat = Some(50.0);
+        row.lon = Some(-1.0);
+        if seq % 6 == 5 {
+            row.icao24 = Some(0x3FF);
+            row.alt_ft = Some(seq as f64);
+        } else {
+            row.icao24 = Some(0x400);
+            row.alt_ft = match k {
+                3 => None,
+                9 => Some(f64::NAN),
+                _ => Some((k.saturating_mul(37).saturating_add(5) % 11) as f64 * 100.0),
+            };
+            k = k.saturating_add(1);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// The position of the lowest (or highest) altitude point, the first one on a tie. Points without
+/// a finite altitude are skipped. This copies `prompt::extreme_index` on purpose, so that the
+/// test does not depend on the viewer crate.
+fn reference_extreme(alts: &[Option<f64>], want_highest: bool) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (position, alt) in alts.iter().enumerate() {
+        let Some(alt) = alt.filter(|v| v.is_finite()) else {
+            continue;
+        };
+        let replace = match best {
+            None => true,
+            Some((_, current)) => {
+                if want_highest {
+                    alt > current
+                } else {
+                    alt < current
+                }
+            }
+        };
+        if replace {
+            best = Some((position, alt));
+        }
+    }
+    best.map(|(position, _)| position)
+}
+
+/// The positions that `prompt::thin` keeps, copied from that function.
+fn reference_keep(alts: &[Option<f64>], limit: usize) -> Vec<usize> {
+    let limit = limit.max(1);
+    let count = alts.len();
+    if count <= limit {
+        return (0..count).collect();
+    }
+    let stride = count.div_ceil(limit);
+    let mut keep: BTreeSet<usize> = (0..count).step_by(stride).collect();
+    keep.insert(count.saturating_sub(1));
+    keep.extend(reference_extreme(alts, false));
+    keep.extend(reference_extreme(alts, true));
+    keep.into_iter().collect()
+}
+
+/// The seqs of aircraft 0x400 in seq order, and its altitudes in the same order.
+fn track_of_400(rows: &[IndexRow]) -> (Vec<u64>, Vec<Option<f64>>) {
+    rows.iter()
+        .filter(|row| row.icao24 == Some(0x400))
+        .map(|row| (row.seq, row.alt_ft))
+        .unzip()
+}
+
+#[test]
+fn track_thinned_keeps_the_rule_positions() -> TestResult {
+    let dir = Scratch::new("thin")?;
+    let path = dir.file("index.duckdb");
+    let rows = thin_rows();
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+
+    let (seqs, alts) = track_of_400(&rows);
+    assert_eq!(seqs.len(), 50);
+    let expected_positions = reference_keep(&alts, 7);
+    assert_eq!(
+        expected_positions.len(),
+        10,
+        "7 spread points, the last, lowest and highest"
+    );
+    assert!(
+        expected_positions.contains(&7),
+        "the first lowest point is kept"
+    );
+    assert!(
+        expected_positions.contains(&4),
+        "the first highest point is kept"
+    );
+    let expected: Vec<u64> = expected_positions
+        .into_iter()
+        .filter_map(|position| seqs.get(position).copied())
+        .collect();
+
+    let (points, total) = index.track_thinned(0x400, 7)?;
+    assert_eq!(total, 50);
+    assert_eq!(
+        points.iter().map(|point| point.seq).collect::<Vec<_>>(),
+        expected
+    );
+
+    let (empty, none) = index.track_thinned(0xFF_FFFE, 7)?;
+    assert!(empty.is_empty());
+    assert_eq!(none, 0);
+    Ok(())
+}
+
+#[test]
+fn track_points_rowid_follows_icao_seq() -> TestResult {
+    let dir = Scratch::new("rowid")?;
+    let path = dir.file("index.duckdb");
+    let rows: Vec<IndexRow> = (0..TOTAL).map(sample_row).collect();
+    build(&path, &rows)?;
+
+    let conn = Connection::open(&path)?;
+    let mut stmt = conn.prepare("SELECT rowid, icao24, seq FROM track_points ORDER BY rowid")?;
+    let mut found = stmt.query(())?;
+    let mut previous: Option<(u32, u64)> = None;
+    let mut count = 0_u64;
+    while let Some(row) = found.next()? {
+        let icao24: u32 = row.get(1)?;
+        let seq: u64 = row.get(2)?;
+        if let Some(prior) = previous {
+            assert!(
+                (icao24, seq) > prior,
+                "rowid order breaks (icao24, seq) order at {icao24:#x} seq {seq}"
+            );
+        }
+        previous = Some((icao24, seq));
+        count = count.saturating_add(1);
+    }
+    assert!(count > 0);
+    Ok(())
+}
+
+#[test]
+fn bbox_equals_min_and_max_of_all_points() -> TestResult {
+    let dir = Scratch::new("bbox")?;
+    let path = dir.file("index.duckdb");
+    let rows: Vec<IndexRow> = (0..TOTAL).map(sample_row).collect();
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+
+    let points: Vec<&IndexRow> = rows
+        .iter()
+        .filter(|row| {
+            row.status == HealthCode::Ok
+                && row.category == Some(21)
+                && row.icao24.is_some()
+                && row.lat.is_some()
+                && row.lon.is_some()
+        })
+        .collect();
+    assert!(!points.is_empty());
+    let lons = points.iter().filter_map(|row| row.lon);
+    let lats = points.iter().filter_map(|row| row.lat);
+    let min_lon = lons.clone().fold(f64::INFINITY, f64::min);
+    let max_lon = lons.fold(f64::NEG_INFINITY, f64::max);
+    let min_lat = lats.clone().fold(f64::INFINITY, f64::min);
+    let max_lat = lats.fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!(index.bbox()?, Some([min_lon, min_lat, max_lon, max_lat]));
+
+    let empty_path = dir.file("empty.duckdb");
+    build(&empty_path, &[])?;
+    assert_eq!(TrackIndex::open(&empty_path)?.bbox()?, None);
+    Ok(())
+}
+
+#[test]
+fn record_at_finds_a_row_and_none_for_a_missing_key() -> TestResult {
+    let dir = Scratch::new("record-at")?;
+    let path = dir.file("index.duckdb");
+    let rows = thin_rows();
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+
+    let wanted = rows.get(7).cloned();
+    assert!(wanted.is_some());
+    assert_eq!(index.record_at(7, 0, 0)?, wanted);
+    assert_eq!(index.record_at(999, 0, 0)?, None);
+
+    // Two records with one key are refused.
+    let clash_path = dir.file("clash.duckdb");
+    build(&clash_path, &[sample_row(0), sample_row(1)])?;
+    let clash = TrackIndex::open(&clash_path)?;
+    match clash.record_at(0, 0, 0) {
+        Err(IndexError::Db { message, .. }) => assert_eq!(message, "two rows for key"),
+        other => return Err(format!("expected two rows for key, got {other:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn try_clone_reads_the_same_rows() -> TestResult {
+    let dir = Scratch::new("clone")?;
+    let path = dir.file("index.duckdb");
+    let rows: Vec<IndexRow> = (0..100).map(sample_row).collect();
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+    let copy = index.try_clone()?;
+
+    assert_eq!(copy.meta(), index.meta());
+    assert_eq!(
+        copy.page(&PageFilter::default(), None, 100)?,
+        index.page(&PageFilter::default(), None, 100)?
+    );
+    assert_eq!(copy.aircraft()?, index.aircraft()?);
+    Ok(())
+}
+
+#[test]
+fn tag_spans_match_the_squawk_records() -> TestResult {
+    let dir = Scratch::new("tags")?;
+    let path = dir.file("index.duckdb");
+    let rows: Vec<IndexRow> = (0..TOTAL).map(sample_row).collect();
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+
+    // Rows are in seq order, so the first and last matching row of each group are its span.
+    let mut groups: BTreeMap<(u32, String), Vec<&IndexRow>> = BTreeMap::new();
+    for row in &rows {
+        let emergency = matches!(row.squawk.as_deref(), Some("7500" | "7600" | "7700"));
+        if let (true, Some(icao24), Some(squawk)) = (
+            row.category == Some(21)
+                && matches!(row.status, HealthCode::Ok | HealthCode::Recovered)
+                && emergency,
+            row.icao24,
+            row.squawk.clone(),
+        ) {
+            groups.entry((icao24, squawk)).or_default().push(row);
+        }
+    }
+    let span = |row: &IndexRow| SpanRef {
+        seq: row.seq,
+        frame_index: row.frame_index,
+        block_index: row.block_index,
+        record_index: row.record_index,
+        tod_s: row.tod_s,
+    };
+    let mut expected = Vec::new();
+    for ((icao24, squawk), members) in &groups {
+        let (Some(first), Some(last)) = (members.first(), members.last()) else {
+            continue;
+        };
+        expected.push(TagSpan {
+            icao24: *icao24,
+            squawk: squawk.clone(),
+            records: u64::try_from(members.len())?,
+            first: span(first),
+            last: span(last),
+        });
+    }
+    assert!(!expected.is_empty());
+    assert_eq!(index.tag_spans()?, expected);
+    Ok(())
+}
+
+#[test]
+fn extremes_pick_the_first_point_on_a_tie() -> TestResult {
+    let dir = Scratch::new("extremes")?;
+    let path = dir.file("index.duckdb");
+    let rows = thin_rows();
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+
+    let (seqs, _) = track_of_400(&rows);
+    let found = index.extremes()?;
+    let row = found
+        .iter()
+        .find(|row| row.icao24 == 0x400)
+        .ok_or("no extremes row for 0x400")?;
+    let lowest = row.lowest.clone().ok_or("no lowest point")?;
+    let highest = row.highest.clone().ok_or("no highest point")?;
+    assert_eq!(lowest.alt_ft, 0.0);
+    assert_eq!(Some(lowest.seq), seqs.get(7).copied());
+    assert_eq!(highest.alt_ft, 1_000.0);
+    assert_eq!(Some(highest.seq), seqs.get(4).copied());
+    Ok(())
+}
+
+#[test]
+fn squawk_firsts_list_the_first_record_of_each_squawk() -> TestResult {
+    let dir = Scratch::new("squawk-firsts")?;
+    let path = dir.file("index.duckdb");
+    // Each entry is (aircraft, squawk, status, has a position). Its seq is its position in this list.
+    let script: [(u32, &str, HealthCode, bool); 13] = [
+        (0x500, "1200", HealthCode::Ok, true),
+        (0x500, "7700", HealthCode::Ok, true),
+        (0x500, "1200", HealthCode::Ok, true),
+        (0x500, "2000", HealthCode::Ok, true),
+        (0x500, "6000", HealthCode::Ok, false),
+        (0x500, "3000", HealthCode::Quarantined, true),
+        (0x500, "3000", HealthCode::Ok, true),
+        (0x500, "4000", HealthCode::Recovered, true),
+        (0x500, "4000", HealthCode::Ok, true),
+        (0x500, "5000", HealthCode::Ok, true),
+        (0x501, "7500", HealthCode::Ok, true),
+        (0x501, "7500", HealthCode::Ok, true),
+        (0x501, "7600", HealthCode::Recovered, true),
+    ];
+    let mut rows = Vec::new();
+    for (seq, (icao24, squawk, status, positioned)) in script.iter().enumerate() {
+        let mut row = sample_row(u64::try_from(seq)?);
+        row.icao24 = Some(*icao24);
+        row.squawk = Some((*squawk).to_owned());
+        row.status = *status;
+        row.category = Some(21);
+        // Each record needs its own (frame, block, record) key, as in a real recording.
+        row.frame_index = u64::try_from(seq)?;
+        if !*positioned {
+            row.lat = None;
+            row.lon = None;
+        }
+        rows.push(row);
+    }
+    build(&path, &rows)?;
+    let index = TrackIndex::open(&path)?;
+
+    let span_of = |seq: u64| -> TestResult<SpanRef> {
+        let row = rows
+            .iter()
+            .find(|row| row.seq == seq)
+            .ok_or("no row with this seq")?;
+        Ok(SpanRef {
+            seq: row.seq,
+            frame_index: row.frame_index,
+            block_index: row.block_index,
+            record_index: row.record_index,
+            tod_s: row.tod_s,
+        })
+    };
+    // Track points are OK, category 21, with a position. Seq 4 (no position), 5 and 7 (not OK),
+    // and 12 (not OK) are not track points, so their squawks are not listed. Aircraft 0x500 has
+    // six distinct track squawks, and only the first four in track order are kept: 1200 (seq 0),
+    // 7700 (1), 2000 (3) and 3000 (6). 4000 and 5000 are dropped. Aircraft 0x501 has one code.
+    let wanted: [(u32, &str, u64); 5] = [
+        (0x500, "1200", 0),
+        (0x500, "7700", 1),
+        (0x500, "2000", 3),
+        (0x500, "3000", 6),
+        (0x501, "7500", 10),
+    ];
+    let mut expected = Vec::new();
+    for (icao24, squawk, seq) in wanted {
+        expected.push(SquawkFirst {
+            icao24,
+            squawk: squawk.to_owned(),
+            first: span_of(seq)?,
+        });
+    }
+    assert_eq!(index.squawk_firsts()?, expected);
     Ok(())
 }

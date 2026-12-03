@@ -22,7 +22,9 @@ fn real_run_tags_are_printed() -> TestResult {
 
     let client = ClaudeClient::for_tests("http://127.0.0.1:9", Duration::from_secs(5));
     let session = Session::new(index, None, client);
-    let index = session.index();
+    let index = session
+        .envelope_index()
+        .ok_or("this run is not an envelope run")?;
 
     println!("index_open_ms={index_open_ms}");
     println!("aircraft={}", index.aircraft.len());
