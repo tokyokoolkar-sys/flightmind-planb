@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +53,18 @@ pub const DEFAULT_MAX_BYTES: u64 = 1_073_741_824;
 /// real recording is about 2.85 GiB.
 pub const DEFAULT_MAX_ENVELOPE_BYTES: u64 = 8_589_934_592;
 
+/// Most worker threads one run starts. A larger `CleanOptions::threads` is treated as this value.
+pub const MAX_THREADS: usize = 64;
+
+/// Most frames in one batch of the threaded path.
+const BATCH_FRAMES: usize = 512;
+
+/// Frame bytes at which a batch of the threaded path closes.
+const BATCH_BYTES: usize = 65_536;
+
+/// Most batches that wait between the reader and the writer of the threaded path.
+const ORDER_QUEUE_MAX: usize = 16;
+
 /// Options for [`run_clean`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CleanOptions {
@@ -64,6 +78,9 @@ pub struct CleanOptions {
     pub max_fault_bytes: Option<u64>,
     /// Largest size in bytes of envelopes.ndjson. None means [`DEFAULT_MAX_ENVELOPE_BYTES`].
     pub max_envelope_bytes: Option<u64>,
+    /// Worker threads that decode frames. 0 or 1 runs on the calling thread. Values above
+    /// `MAX_THREADS` (64) are treated as 64. The output is the same for every value.
+    pub threads: usize,
     /// Also write the track index to this DuckDB file. Exists only with the `index` feature.
     #[cfg(feature = "index")]
     pub index: Option<PathBuf>,
@@ -329,7 +346,15 @@ fn run(
         max_fault_bytes,
         outputs.envelopes.is_some().then_some(max_envelope_bytes),
     );
-    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts, range);
+    let mut pipeline = Pipeline::new(
+        &registry,
+        input,
+        header.linktype,
+        sinks,
+        counts,
+        range,
+        opts.threads.min(MAX_THREADS),
+    );
     let stop = match pipeline.read(opened) {
         Ok(stop) => stop,
         // A usage error found only after the walk: nothing was decoded, so the new .partial
@@ -399,7 +424,7 @@ pub fn run_decode(input: &Path, ndjson: &Path) -> Result<RunSummary, PipelineErr
     // Decode has no byte budget: every envelope is written, so no line is refused.
     let sinks = Sinks::for_decode(ndjson, u64::MAX)?;
     let counts = Counts::new(u64::MAX, Some(u64::MAX));
-    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts, None);
+    let mut pipeline = Pipeline::new(&registry, input, header.linktype, sinks, counts, None, 1);
     let stop = pipeline.read(opened)?;
     let Pipeline {
         mut counts, sinks, ..
@@ -700,6 +725,68 @@ struct FrameLines {
     quarantined: u64,
 }
 
+/// The settings that the work on one frame needs. They are fixed for the whole run.
+struct WorkCfg<'a> {
+    registry: &'a SpecRegistry,
+    source: &'a str,
+    linktype: i32,
+    /// envelopes.ndjson is written.
+    envelopes: bool,
+    /// faults.jsonl is written.
+    faults: bool,
+    #[cfg(feature = "index")]
+    index: bool,
+}
+
+/// Where the line of an envelope goes in faults.jsonl. The frame alone decides it: the byte budget
+/// is applied later, when the line is written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FaultsLine {
+    /// The envelope does not go to faults.jsonl.
+    Skip,
+    /// The envelope goes to faults.jsonl, subject to its byte budget.
+    Write,
+    /// The frame already has `FRAME_LINE_CAP` envelopes of this status, so this one is counted as
+    /// suppressed and not written.
+    PastCap,
+}
+
+/// One serialised envelope line in a [`FrameOut`]. The line is the next `len` bytes of
+/// `FrameOut::bytes`, after the lines before it.
+struct LineMeta {
+    len: usize,
+    /// The envelope's `provenance.frame_index`.
+    frame: u64,
+    faults: FaultsLine,
+}
+
+/// Everything one frame produces. It changes no counter and writes no file. `Pipeline::apply`
+/// applies it, in frame order.
+#[derive(Default)]
+struct FrameOut {
+    /// The fault codes raised by the frame, one entry per fault.
+    codes: Vec<FaultCode>,
+    records: RecordsByStatus,
+    state: FrameState,
+    is_udp: bool,
+    /// Index rows in the order the frame made them. Each `seq` is 0 until `apply` sets it.
+    #[cfg(feature = "index")]
+    rows: Vec<IndexRow>,
+    /// The serialised envelope lines of the frame, one after another.
+    bytes: Vec<u8>,
+    lines: Vec<LineMeta>,
+    /// The serialised cap line of the frame, when its envelopes were past the cap.
+    cap_line: Option<Vec<u8>>,
+}
+
+/// The work on one frame, before its output is applied.
+struct FrameWork<'c, 'a> {
+    cfg: &'c WorkCfg<'a>,
+    out: FrameOut,
+    /// The envelopes of this frame that were offered to faults.jsonl, by status.
+    lines: FrameLines,
+}
+
 /// Reads frames in order and sends each one to its output.
 struct Pipeline<'a> {
     registry: &'a SpecRegistry,
@@ -707,11 +794,10 @@ struct Pipeline<'a> {
     linktype: i32,
     sinks: Sinks,
     counts: Counts,
-    lines: FrameLines,
-    /// Scratch buffer for one serialised envelope. Cleared before each envelope, so it holds at most one line.
-    line: Vec<u8>,
     /// The frames to decode, or None to decode every frame.
     range: Option<FrameRange>,
+    /// Worker threads for the frames. 0 or 1 reads on the calling thread.
+    threads: usize,
     region: RegionTrack,
     /// Seq of the next index row. It counts only the rows appended to the index.
     #[cfg(feature = "index")]
@@ -759,6 +845,7 @@ impl<'a> Pipeline<'a> {
         sinks: Sinks,
         counts: Counts,
         range: Option<FrameRange>,
+        threads: usize,
     ) -> Self {
         let name = input.file_name().unwrap_or(input.as_os_str());
         Pipeline {
@@ -767,9 +854,8 @@ impl<'a> Pipeline<'a> {
             linktype,
             sinks,
             counts,
-            lines: FrameLines::default(),
-            line: Vec::new(),
             range,
+            threads,
             region: RegionTrack::default(),
             #[cfg(feature = "index")]
             index_seq: 0,
@@ -779,7 +865,8 @@ impl<'a> Pipeline<'a> {
     /// Processes every frame. Returns the file-level fault that stopped reading, if any.
     fn read(&mut self, opened: Opened) -> Result<Option<Fault>, PipelineError> {
         let stop = match opened {
-            Opened::Reader(reader) => self.read_frames(reader)?,
+            Opened::Reader(reader) if self.threads <= 1 => self.read_frames(reader)?,
+            Opened::Reader(reader) => self.read_threaded(reader)?,
             Opened::Refused(fault) => {
                 self.region.ended_at = Some(RegionEnd::StopFault);
                 self.region.end_offset = fault.file_offset;
@@ -840,53 +927,211 @@ impl<'a> Pipeline<'a> {
         Ok(None)
     }
 
-    fn frame(&mut self, frame: &Frame) -> Result<(), PipelineError> {
-        bump(&mut self.counts.frames_in);
+    /// Reads the frames of `reader` on `self.threads` worker threads. One reader thread cuts the
+    /// frames into batches, the workers run `work_frame` on them, and this thread applies the
+    /// results in frame order. The output is the same as the sequential path's.
+    fn read_threaded(
+        &mut self,
+        reader: FrameReader<'static>,
+    ) -> Result<Option<Fault>, PipelineError> {
+        let threads = self.threads;
+        let range = self.range;
         let source = Arc::clone(&self.source);
-        let text: &str = &source;
-        let mut state = FrameState::default();
-        let is_udp = match udp_of(frame, self.linktype) {
-            FrameOutcome::Udp(datagram) => {
-                self.blocks(text, frame, &datagram, &mut state)?;
-                true
+        let cfg = self.cfg(source.as_ref());
+        let end = thread::scope(|scope| -> Result<ReadEnd, PipelineError> {
+            let (jobs_tx, jobs_rx) = mpsc::sync_channel::<Job>(threads);
+            let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+            let order_cap = threads.saturating_mul(2).min(ORDER_QUEUE_MAX);
+            let (order_tx, order_rx) = mpsc::sync_channel::<Receiver<BatchOut>>(order_cap);
+            let mut workers = Vec::with_capacity(threads);
+            for i in 0..threads {
+                let jobs = Arc::clone(&jobs_rx);
+                let cfg = &cfg;
+                let worker = thread::Builder::new()
+                    .name(format!("fm-decode-{i}"))
+                    .spawn_scoped(scope, move || work_batches(cfg, jobs))
+                    .map_err(spawn_failed)?;
+                workers.push(worker);
             }
-            FrameOutcome::Passthrough => false,
-            FrameOutcome::Fault(fault) => {
-                self.count(&fault, &mut state);
-                let ctx = FrameCtx {
-                    source_file: text,
-                    frame,
-                };
-                if let Some(envelope) = Envelope::from_frame_fault(&ctx, &fault) {
-                    self.emit(frame, &envelope)?;
-                }
-                false
+            // Only the workers hold the job receiver now. Once they all stop, the reader's next
+            // send on `jobs` fails and the reader stops.
+            drop(jobs_rx);
+            let reader_thread = thread::Builder::new()
+                .name("fm-read".to_string())
+                .spawn_scoped(scope, move || {
+                    read_batches(reader, range, jobs_tx, order_tx)
+                })
+                .map_err(spawn_failed)?;
+            let written = self.drain(order_rx);
+            // `drain` has dropped `order_rx`, so a reader that is still running stops at its next send.
+            let read = reader_thread.join();
+            let mut workers_panicked = false;
+            for worker in workers {
+                workers_panicked |= worker.join().is_err();
             }
-        };
-        self.end_frame(text, frame)?;
-        self.route(frame, state, is_udp)
+            let Ok(end) = read else {
+                return Err(PipelineError::Internal(
+                    "the read thread panicked".to_string(),
+                ));
+            };
+            // A panic is reported ahead of a writer error, which the panic may have caused.
+            if workers_panicked {
+                return Err(PipelineError::Internal(
+                    "a decode worker thread panicked".to_string(),
+                ));
+            }
+            written?;
+            if end.aborted {
+                return Err(PipelineError::Internal(
+                    "decoding stopped early".to_string(),
+                ));
+            }
+            Ok(end)
+        })?;
+        self.region = end.region;
+        Ok(end.stop)
     }
 
-    /// Writes the cap line of the frame when any of its envelopes were past the cap, then starts
-    /// the next frame's counts. The cap line goes after the frame's last envelope.
-    fn end_frame(&mut self, source: &str, frame: &Frame) -> Result<(), PipelineError> {
-        let lines = std::mem::take(&mut self.lines);
-        let suppressed = Suppressed {
-            recovered: lines.recovered.saturating_sub(FRAME_LINE_CAP),
-            quarantined: lines.quarantined.saturating_sub(FRAME_LINE_CAP),
-        };
-        if suppressed.recovered == 0 && suppressed.quarantined == 0 {
-            return Ok(());
+    /// Applies the batches that `order` holds, in the order it holds them, on the calling thread.
+    /// A batch with a worker error applies its frames before the error, then returns that error.
+    /// `order` is dropped on return, which stops the reader and the workers.
+    fn drain(&mut self, order: Receiver<Receiver<BatchOut>>) -> Result<(), PipelineError> {
+        while let Ok(pending) = order.recv() {
+            let Ok(batch) = pending.recv() else {
+                return Err(PipelineError::Internal(
+                    "a decode worker stopped before its batch was done".to_string(),
+                ));
+            };
+            for (frame, out) in batch.frames {
+                self.apply(&frame, out)?;
+            }
+            if let Some(message) = batch.error {
+                return Err(PipelineError::Internal(message));
+            }
         }
-        let ctx = FrameCtx {
-            source_file: source,
-            frame,
+        Ok(())
+    }
+
+    /// The settings that a frame's work needs. `source` is the input's file name, which the
+    /// caller keeps alive for as long as the returned settings are used.
+    fn cfg<'c>(&self, source: &'c str) -> WorkCfg<'c>
+    where
+        'a: 'c,
+    {
+        WorkCfg {
+            registry: self.registry,
+            source,
+            linktype: self.linktype,
+            envelopes: self.sinks.envelopes.is_some(),
+            faults: self.sinks.faults.is_some(),
+            #[cfg(feature = "index")]
+            index: self.sinks.index.is_some(),
+        }
+    }
+
+    /// Does the work of one frame, then applies its output. Frames must be passed in file order.
+    fn frame(&mut self, frame: &Frame) -> Result<(), PipelineError> {
+        let out =
+            work_frame(&self.cfg(self.source.as_ref()), frame).map_err(PipelineError::Internal)?;
+        self.apply(frame, out)
+    }
+
+    /// Applies the output of one frame, in frame order. Counts, index rows, envelope lines, the cap
+    /// line and the routing all happen here, in the order the single-threaded pipeline used.
+    fn apply(&mut self, frame: &Frame, out: FrameOut) -> Result<(), PipelineError> {
+        bump(&mut self.counts.frames_in);
+        for code in &out.codes {
+            self.count_name(*code);
+        }
+        self.counts.records.add(out.records);
+        #[cfg(feature = "index")]
+        self.append_rows(out.rows)?;
+        self.write_lines(&out.bytes, &out.lines)?;
+        if let Some(cap_line) = &out.cap_line {
+            self.write_cap_line(cap_line, frame.index)?;
+        }
+        self.route(frame, out.state, out.is_udp)
+    }
+
+    /// Appends the index rows of one frame. Each row gets the next seq value, as it did when the
+    /// rows were appended one at a time.
+    #[cfg(feature = "index")]
+    fn append_rows(&mut self, rows: Vec<IndexRow>) -> Result<(), PipelineError> {
+        let Some(index) = self.sinks.index.as_mut() else {
+            return Ok(());
         };
-        let cap_line = Envelope::lines_suppressed(&ctx, suppressed);
-        self.line.clear();
-        push_line(&mut self.line, &cap_line).map_err(serialise)?;
+        for mut row in rows {
+            row.seq = self.index_seq;
+            index
+                .out
+                .append(row)
+                .map_err(|err| index_error(&index.path, err))?;
+            bump(&mut self.index_seq);
+        }
+        Ok(())
+    }
+
+    /// Writes the envelope lines of one frame, in order. Line `i` is the `len` bytes of `bytes`
+    /// after the lines before it.
+    fn write_lines(&mut self, bytes: &[u8], lines: &[LineMeta]) -> Result<(), PipelineError> {
+        let mut start: usize = 0;
+        for meta in lines {
+            let end = start.checked_add(meta.len).ok_or_else(|| {
+                PipelineError::Internal(format!(
+                    "envelope line at byte {start} of length {} overflows",
+                    meta.len
+                ))
+            })?;
+            let line = bytes.get(start..end).ok_or_else(|| {
+                PipelineError::Internal(format!(
+                    "envelope line {start}..{end} is past the {} serialised bytes of its frame",
+                    bytes.len()
+                ))
+            })?;
+            self.write_envelope(line, meta)?;
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// Writes one envelope line to envelopes.ndjson and to faults.jsonl, as `meta` says. Each byte
+    /// budget may refuse the line, and each refusal is counted.
+    fn write_envelope(&mut self, line: &[u8], meta: &LineMeta) -> Result<(), PipelineError> {
+        if self.sinks.envelopes.is_some() {
+            let out = &mut self.counts.envelopes_out;
+            bump(&mut out.envelopes);
+            if write_line(&mut self.sinks.envelopes, line, meta.frame)? {
+                bump(&mut out.envelopes_written);
+            } else {
+                bump(&mut out.suppressed_by_budget);
+            }
+        }
+        match meta.faults {
+            FaultsLine::Skip => {}
+            FaultsLine::PastCap => {
+                let out = &mut self.counts.faults_out;
+                bump(&mut out.envelopes);
+                bump(&mut out.suppressed_by_frame_cap);
+            }
+            FaultsLine::Write => {
+                let out = &mut self.counts.faults_out;
+                bump(&mut out.envelopes);
+                if write_line(&mut self.sinks.faults, line, meta.frame)? {
+                    bump(&mut out.envelopes_written);
+                    bump(&mut out.lines_written);
+                } else {
+                    bump(&mut out.suppressed_by_budget);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the cap line of a frame to faults.jsonl. The cap line goes after the frame's last
+    /// envelope, and it is counted apart from the envelopes.
+    fn write_cap_line(&mut self, line: &[u8], frame_index: u64) -> Result<(), PipelineError> {
         let out = &mut self.counts.faults_out;
-        if write_line(&mut self.sinks.faults, &self.line, frame.index)? {
+        if write_line(&mut self.sinks.faults, line, frame_index)? {
             bump(&mut out.cap_lines_written);
             bump(&mut out.lines_written);
         } else {
@@ -895,214 +1140,13 @@ impl<'a> Pipeline<'a> {
         Ok(())
     }
 
-    fn blocks(
-        &mut self,
-        source: &str,
-        frame: &Frame,
-        datagram: &UdpDatagram<'_>,
-        state: &mut FrameState,
-    ) -> Result<(), PipelineError> {
-        let payload = datagram.payload;
-        let items = split_datagram(payload, datagram.payload_offset);
-        for (block_index, item) in items.into_iter().enumerate() {
-            let block_index = u32::try_from(block_index).unwrap_or(u32::MAX);
-            match item {
-                SplitItem::Padding { fault, .. } => self.count(&fault, state),
-                SplitItem::Fault { offset, len, fault } => {
-                    self.count(&fault, state);
-                    let ctx = BlockCtx {
-                        frame: FrameCtx {
-                            source_file: source,
-                            frame,
-                        },
-                        udp: datagram,
-                        block_index,
-                        offset,
-                        bytes: span(payload, offset, len),
-                    };
-                    if let Some(envelope) = Envelope::from_block_fault(&ctx, &fault) {
-                        self.emit(frame, &envelope)?;
-                    }
-                }
-                SplitItem::Block { offset, cat, bytes } => {
-                    let ctx = BlockCtx {
-                        frame: FrameCtx {
-                            source_file: source,
-                            frame,
-                        },
-                        udp: datagram,
-                        block_index,
-                        offset,
-                        bytes,
-                    };
-                    self.decode(&ctx, cat, state)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn decode(
-        &mut self,
-        ctx: &BlockCtx<'_>,
-        cat: u8,
-        state: &mut FrameState,
-    ) -> Result<(), PipelineError> {
-        let registry = self.registry;
-        match decode_block(registry, cat, ctx.bytes) {
-            BlockOutcome::Skipped(fault) => self.count(&fault, state),
-            BlockOutcome::Decoded { records, padding } => {
-                if let Some(fault) = padding {
-                    self.count(&fault, state);
-                }
-                let Some(spec) = registry.get(cat) else {
-                    return Ok(());
-                };
-                for (record_index, outcome) in records.iter().enumerate() {
-                    let record_index = u32::try_from(record_index).unwrap_or(u32::MAX);
-                    if cat == 21 {
-                        state.cat021 = true;
-                    }
-                    self.counts.records.count(outcome.status);
-                    if self.needs_envelope(outcome.status) {
-                        let envelope = Envelope::from_record(ctx, spec, record_index, outcome);
-                        for fault in &envelope.health.faults {
-                            self.count(fault, state);
-                        }
-                        self.emit(ctx.frame.frame, &envelope)?;
-                    } else {
-                        for fault in outcome.record.faults.iter().chain(outcome.faults.iter()) {
-                            self.count(fault, state);
-                        }
-                        self.index_record(ctx, spec, record_index, outcome)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Counts one fault in the frame. An error-severity fault marks the frame for quarantine.
-    fn count(&mut self, fault: &Fault, state: &mut FrameState) {
-        self.count_code(fault);
-        if fault.code.severity() == Severity::Error {
-            state.error = true;
-        }
-    }
-
     fn count_code(&mut self, fault: &Fault) {
-        let entry = self.counts.faults.entry(code_name(fault.code)).or_insert(0);
+        self.count_name(fault.code);
+    }
+
+    fn count_name(&mut self, code: FaultCode) {
+        let entry = self.counts.faults.entry(code_name(code)).or_insert(0);
         *entry = entry.saturating_add(1);
-    }
-
-    /// Writes one envelope as an NDJSON line to the envelopes file. It also goes to faults.jsonl when
-    /// its status is RECOVERED or QUARANTINED and its frame is within the cap. Each file's byte
-    /// budget may refuse the line, and the refusal is counted. `source_frame` is the frame the
-    /// envelope was made from. The index gets the envelope first and ignores the byte budgets.
-    fn emit(&mut self, source_frame: &Frame, envelope: &Envelope) -> Result<(), PipelineError> {
-        #[cfg(feature = "index")]
-        self.index_row(source_frame, envelope)?;
-        #[cfg(not(feature = "index"))]
-        let _ = source_frame;
-        let frame = envelope.provenance.frame_index;
-        let to_envelopes = self.sinks.envelopes.is_some();
-        let to_faults = self.sinks.faults.is_some() && is_faults_envelope(envelope);
-        if !to_envelopes && !to_faults {
-            return Ok(());
-        }
-        self.line.clear();
-        push_line(&mut self.line, envelope).map_err(serialise)?;
-        if to_envelopes {
-            let out = &mut self.counts.envelopes_out;
-            bump(&mut out.envelopes);
-            if write_line(&mut self.sinks.envelopes, &self.line, frame)? {
-                bump(&mut out.envelopes_written);
-            } else {
-                bump(&mut out.suppressed_by_budget);
-            }
-        }
-        if to_faults {
-            // Only RECOVERED and QUARANTINED envelopes reach this point (`is_faults_envelope`).
-            let lines = match envelope.health.status {
-                HealthStatus::Recovered => &mut self.lines.recovered,
-                HealthStatus::Ok | HealthStatus::Quarantined => &mut self.lines.quarantined,
-            };
-            bump(lines);
-            let seen = *lines;
-            let out = &mut self.counts.faults_out;
-            bump(&mut out.envelopes);
-            if seen > FRAME_LINE_CAP {
-                bump(&mut out.suppressed_by_frame_cap);
-            } else if write_line(&mut self.sinks.faults, &self.line, frame)? {
-                bump(&mut out.envelopes_written);
-                bump(&mut out.lines_written);
-            } else {
-                bump(&mut out.suppressed_by_budget);
-            }
-        }
-        Ok(())
-    }
-
-    /// Appends the row of a record envelope to the index. A block-level fault has no row, so it
-    /// does not use a seq value.
-    #[cfg(feature = "index")]
-    fn index_row(
-        &mut self,
-        source_frame: &Frame,
-        envelope: &Envelope,
-    ) -> Result<(), PipelineError> {
-        let Some(index) = self.sinks.index.as_mut() else {
-            return Ok(());
-        };
-        let Some(row) = IndexRow::from_envelope(self.index_seq, source_frame, envelope) else {
-            return Ok(());
-        };
-        index
-            .out
-            .append(row)
-            .map_err(|err| index_error(&index.path, err))?;
-        bump(&mut self.index_seq);
-        Ok(())
-    }
-
-    /// Whether a record needs its full envelope. faults.jsonl takes only RECOVERED and QUARANTINED
-    /// envelopes (`is_faults_envelope`), so an OK record needs one only for the envelopes file.
-    fn needs_envelope(&self, status: RecordStatus) -> bool {
-        self.sinks.envelopes.is_some()
-            || (self.sinks.faults.is_some() && status != RecordStatus::Ok)
-    }
-
-    /// Appends the index row of a record that needs no envelope. The row equals the one
-    /// `index_row` gives for the envelope of the same record.
-    #[cfg(feature = "index")]
-    fn index_record(
-        &mut self,
-        ctx: &BlockCtx<'_>,
-        spec: &RegisteredSpec,
-        record_index: u32,
-        outcome: &RecordOutcome,
-    ) -> Result<(), PipelineError> {
-        let Some(index) = self.sinks.index.as_mut() else {
-            return Ok(());
-        };
-        let row = IndexRow::from_record(self.index_seq, ctx, spec, record_index, outcome);
-        index
-            .out
-            .append(row)
-            .map_err(|err| index_error(&index.path, err))?;
-        bump(&mut self.index_seq);
-        Ok(())
-    }
-
-    #[cfg(not(feature = "index"))]
-    fn index_record(
-        &mut self,
-        _ctx: &BlockCtx<'_>,
-        _spec: &RegisteredSpec,
-        _record_index: u32,
-        _outcome: &RecordOutcome,
-    ) -> Result<(), PipelineError> {
-        Ok(())
     }
 
     /// Writes the frame to quarantine.pcap when it has an error-severity fault, else to clean.pcap.
@@ -1127,6 +1171,381 @@ impl<'a> Pipeline<'a> {
     }
 }
 
+/// The per-frame work of one frame. It decides what the frame's envelopes and index rows are, and
+/// it keeps the frame's cap counts. It changes no run counter and writes no file.
+impl FrameWork<'_, '_> {
+    /// Counts one fault in the frame. An error-severity fault marks the frame for quarantine.
+    fn count(&mut self, fault: &Fault) {
+        self.out.codes.push(fault.code);
+        if fault.code.severity() == Severity::Error {
+            self.out.state.error = true;
+        }
+    }
+
+    fn blocks(&mut self, frame: &Frame, datagram: &UdpDatagram<'_>) -> Result<(), String> {
+        let source = self.cfg.source;
+        let payload = datagram.payload;
+        let items = split_datagram(payload, datagram.payload_offset);
+        for (block_index, item) in items.into_iter().enumerate() {
+            let block_index = u32::try_from(block_index).unwrap_or(u32::MAX);
+            match item {
+                SplitItem::Padding { fault, .. } => {
+                    self.count(&fault);
+                }
+                SplitItem::Fault { offset, len, fault } => {
+                    self.count(&fault);
+                    let ctx = BlockCtx {
+                        frame: FrameCtx {
+                            source_file: source,
+                            frame,
+                        },
+                        udp: datagram,
+                        block_index,
+                        offset,
+                        bytes: span(payload, offset, len),
+                    };
+                    if let Some(envelope) = Envelope::from_block_fault(&ctx, &fault) {
+                        self.offer(frame, &envelope)?;
+                    }
+                }
+                SplitItem::Block { offset, cat, bytes } => {
+                    let ctx = BlockCtx {
+                        frame: FrameCtx {
+                            source_file: source,
+                            frame,
+                        },
+                        udp: datagram,
+                        block_index,
+                        offset,
+                        bytes,
+                    };
+                    self.decode(&ctx, cat)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self, ctx: &BlockCtx<'_>, cat: u8) -> Result<(), String> {
+        let registry = self.cfg.registry;
+        match decode_block(registry, cat, ctx.bytes) {
+            BlockOutcome::Skipped(fault) => {
+                self.count(&fault);
+            }
+            BlockOutcome::Decoded { records, padding } => {
+                if let Some(fault) = padding {
+                    self.count(&fault);
+                }
+                let Some(spec) = registry.get(cat) else {
+                    return Ok(());
+                };
+                for (record_index, outcome) in records.iter().enumerate() {
+                    let record_index = u32::try_from(record_index).unwrap_or(u32::MAX);
+                    if cat == 21 {
+                        self.out.state.cat021 = true;
+                    }
+                    self.out.records.count(outcome.status);
+                    if self.needs_envelope(outcome.status) {
+                        let envelope = Envelope::from_record(ctx, spec, record_index, outcome);
+                        for fault in &envelope.health.faults {
+                            self.count(fault);
+                        }
+                        self.offer(ctx.frame.frame, &envelope)?;
+                    } else {
+                        for fault in outcome.record.faults.iter().chain(outcome.faults.iter()) {
+                            self.count(fault);
+                        }
+                        self.index_record(ctx, spec, record_index, outcome);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a record needs its full envelope. faults.jsonl takes only RECOVERED and QUARANTINED
+    /// envelopes (`is_faults_envelope`), so an OK record needs one only for the envelopes file.
+    fn needs_envelope(&self, status: RecordStatus) -> bool {
+        self.cfg.envelopes || (self.cfg.faults && status != RecordStatus::Ok)
+    }
+
+    /// Takes one envelope of the frame: its index row, and its serialised line when a file takes
+    /// it. The byte budgets are not applied here. `apply` applies them when it writes the lines.
+    fn offer(&mut self, source_frame: &Frame, envelope: &Envelope) -> Result<(), String> {
+        self.index_envelope(source_frame, envelope);
+        let to_envelopes = self.cfg.envelopes;
+        let to_faults = self.cfg.faults && is_faults_envelope(envelope);
+        if !to_envelopes && !to_faults {
+            return Ok(());
+        }
+        let faults = if to_faults {
+            // Only RECOVERED and QUARANTINED envelopes reach this point (`is_faults_envelope`).
+            let lines = match envelope.health.status {
+                HealthStatus::Recovered => &mut self.lines.recovered,
+                HealthStatus::Ok | HealthStatus::Quarantined => &mut self.lines.quarantined,
+            };
+            bump(lines);
+            if *lines > FRAME_LINE_CAP {
+                FaultsLine::PastCap
+            } else {
+                FaultsLine::Write
+            }
+        } else {
+            FaultsLine::Skip
+        };
+        // The line is serialised even when it is past the cap, so a serialise error stops the
+        // run whether or not the line would be written.
+        let start = self.out.bytes.len();
+        push_line(&mut self.out.bytes, envelope).map_err(serialise)?;
+        let len = self
+            .out
+            .bytes
+            .len()
+            .checked_sub(start)
+            .ok_or_else(|| "serialised envelope shrank while it was written".to_string())?;
+        self.out.lines.push(LineMeta {
+            len,
+            frame: envelope.provenance.frame_index,
+            faults,
+        });
+        Ok(())
+    }
+
+    /// Makes the cap line of the frame when any of its envelopes were past the cap. The line is
+    /// kept in the output, and `apply` writes it after the frame's last envelope.
+    fn cap_line(&mut self, frame: &Frame) -> Result<(), String> {
+        let suppressed = Suppressed {
+            recovered: self.lines.recovered.saturating_sub(FRAME_LINE_CAP),
+            quarantined: self.lines.quarantined.saturating_sub(FRAME_LINE_CAP),
+        };
+        if suppressed.recovered == 0 && suppressed.quarantined == 0 {
+            return Ok(());
+        }
+        let ctx = FrameCtx {
+            source_file: self.cfg.source,
+            frame,
+        };
+        let envelope = Envelope::lines_suppressed(&ctx, suppressed);
+        let mut line = Vec::new();
+        push_line(&mut line, &envelope).map_err(serialise)?;
+        self.out.cap_line = Some(line);
+        Ok(())
+    }
+
+    /// Adds the index row of a record envelope to the frame's rows. A block-level fault has no row.
+    /// The seq value is 0 here, and `apply` sets it.
+    #[cfg(feature = "index")]
+    fn index_envelope(&mut self, source_frame: &Frame, envelope: &Envelope) {
+        if !self.cfg.index {
+            return;
+        }
+        if let Some(row) = IndexRow::from_envelope(0, source_frame, envelope) {
+            self.out.rows.push(row);
+        }
+    }
+
+    #[cfg(not(feature = "index"))]
+    fn index_envelope(&mut self, _source_frame: &Frame, _envelope: &Envelope) {}
+
+    /// Adds the index row of a record that needs no envelope. The row equals the one
+    /// `index_envelope` gives for the envelope of the same record. Its seq value is 0 here.
+    #[cfg(feature = "index")]
+    fn index_record(
+        &mut self,
+        ctx: &BlockCtx<'_>,
+        spec: &RegisteredSpec,
+        record_index: u32,
+        outcome: &RecordOutcome,
+    ) {
+        if !self.cfg.index {
+            return;
+        }
+        let row = IndexRow::from_record(0, ctx, spec, record_index, outcome);
+        self.out.rows.push(row);
+    }
+
+    #[cfg(not(feature = "index"))]
+    fn index_record(
+        &mut self,
+        _ctx: &BlockCtx<'_>,
+        _spec: &RegisteredSpec,
+        _record_index: u32,
+        _outcome: &RecordOutcome,
+    ) {
+    }
+}
+
+/// A batch of frames for one worker. The worker sends its result on `done`, which takes one result.
+struct Job {
+    frames: Vec<Frame>,
+    done: SyncSender<BatchOut>,
+}
+
+/// What a worker made of one batch. `frames` holds the frames that were done, with their output, in
+/// frame order. `error` is set when `work_frame` failed on a frame; that frame and the frames after
+/// it are not in `frames`.
+struct BatchOut {
+    frames: Vec<(Frame, FrameOut)>,
+    error: Option<String>,
+}
+
+/// What the reader thread returns when it stops.
+struct ReadEnd {
+    /// The file-level fault that stopped reading, if any.
+    stop: Option<Fault>,
+    region: RegionTrack,
+    /// True when a channel closed before the reader had finished. The writer or the workers had
+    /// stopped, so the frames after that point were not decoded.
+    aborted: bool,
+}
+
+/// The reader thread of the threaded path. It reads frames as `read_frames` does, applies the
+/// extract range, and sends the frames to the workers in batches. The result receiver of each batch
+/// goes to `order`, in batch order.
+fn read_batches(
+    mut reader: FrameReader<'static>,
+    range: Option<FrameRange>,
+    jobs: SyncSender<Job>,
+    order: SyncSender<Receiver<BatchOut>>,
+) -> ReadEnd {
+    let mut end = ReadEnd {
+        stop: None,
+        region: RegionTrack::default(),
+        aborted: false,
+    };
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut batch_bytes: usize = 0;
+    loop {
+        let frame = match reader.next() {
+            None => {
+                end.region.ended_at = Some(RegionEnd::Eof);
+                break;
+            }
+            Some(Ok(frame)) => frame,
+            Some(Err(fault)) => {
+                end.region.ended_at = Some(RegionEnd::StopFault);
+                end.region.end_offset = fault.file_offset;
+                end.stop = Some(fault);
+                break;
+            }
+        };
+        let is_last = match range {
+            None => false,
+            Some(range) => {
+                if frame.index < range.first {
+                    bump(&mut end.region.frames_skipped);
+                    continue;
+                }
+                end.region.decoded(&frame);
+                range.last == Some(frame.index)
+            }
+        };
+        batch_bytes = batch_bytes.saturating_add(frame.data.len());
+        frames.push(frame);
+        if is_last {
+            end.region.ended_at = Some(RegionEnd::LastFrame);
+            end.region.end_offset = Some(reader.position());
+            break;
+        }
+        if frames.len() >= BATCH_FRAMES || batch_bytes >= BATCH_BYTES {
+            if !send_batch(&mut frames, &jobs, &order) {
+                end.aborted = true;
+                return end;
+            }
+            batch_bytes = 0;
+        }
+    }
+    end.aborted = !send_batch(&mut frames, &jobs, &order);
+    end
+}
+
+/// Sends the pending frames to a worker as one job, and the job's result receiver to the writer.
+/// Sends nothing for an empty batch. Returns false when a channel is closed.
+fn send_batch(
+    frames: &mut Vec<Frame>,
+    jobs: &SyncSender<Job>,
+    order: &SyncSender<Receiver<BatchOut>>,
+) -> bool {
+    if frames.is_empty() {
+        return true;
+    }
+    let (done, pending) = mpsc::sync_channel(1);
+    let job = Job {
+        frames: std::mem::take(frames),
+        done,
+    };
+    jobs.send(job).is_ok() && order.send(pending).is_ok()
+}
+
+/// A worker thread of the threaded path. It takes jobs until the job channel closes, runs
+/// `work_frame` on each frame in order, and sends the batch's result.
+fn work_batches(cfg: &WorkCfg<'_>, jobs: Arc<Mutex<Receiver<Job>>>) {
+    loop {
+        // The lock covers only the receive, so the other workers can take a job while this one works.
+        let received = match jobs.lock() {
+            Ok(rx) => rx.recv(),
+            // Another worker panicked while it held the lock.
+            Err(_) => return,
+        };
+        let Ok(Job { frames, done }) = received else {
+            return;
+        };
+        let mut batch = BatchOut {
+            frames: Vec::with_capacity(frames.len()),
+            error: None,
+        };
+        for frame in frames {
+            match work_frame(cfg, &frame) {
+                Ok(out) => batch.frames.push((frame, out)),
+                Err(message) => {
+                    batch.error = Some(message);
+                    break;
+                }
+            }
+        }
+        // The writer has stopped if its receiver is gone. Then no result is wanted.
+        if done.send(batch).is_err() {
+            return;
+        }
+    }
+}
+
+/// The error for a thread that could not be started.
+fn spawn_failed(err: io::Error) -> PipelineError {
+    PipelineError::Internal(format!("could not start a thread: {err}"))
+}
+
+/// Does the work of one frame: decodes it, raises its fault codes, and makes its envelope lines and
+/// cap line. It reads only `cfg` and `frame`, so the work for several frames could run in any order.
+fn work_frame(cfg: &WorkCfg<'_>, frame: &Frame) -> Result<FrameOut, String> {
+    let mut work = FrameWork {
+        cfg,
+        out: FrameOut::default(),
+        lines: FrameLines::default(),
+    };
+    let is_udp = match udp_of(frame, cfg.linktype) {
+        FrameOutcome::Udp(datagram) => {
+            work.blocks(frame, &datagram)?;
+            true
+        }
+        FrameOutcome::Passthrough => false,
+        FrameOutcome::Fault(fault) => {
+            work.count(&fault);
+            let ctx = FrameCtx {
+                source_file: cfg.source,
+                frame,
+            };
+            if let Some(envelope) = Envelope::from_frame_fault(&ctx, &fault) {
+                work.offer(frame, &envelope)?;
+            }
+            false
+        }
+    };
+    work.out.is_udp = is_udp;
+    work.cap_line(frame)?;
+    Ok(work.out)
+}
+
 impl RecordsByStatus {
     fn count(&mut self, status: RecordStatus) {
         match status {
@@ -1134,6 +1553,13 @@ impl RecordsByStatus {
             RecordStatus::Recovered => bump(&mut self.recovered),
             RecordStatus::Quarantined => bump(&mut self.quarantined),
         }
+    }
+
+    /// Adds `other` to each count. Each sum saturates at `u64::MAX`.
+    fn add(&mut self, other: RecordsByStatus) {
+        self.ok = self.ok.saturating_add(other.ok);
+        self.recovered = self.recovered.saturating_add(other.recovered);
+        self.quarantined = self.quarantined.saturating_add(other.quarantined);
     }
 }
 
@@ -1631,6 +2057,7 @@ fn internal(err: serde_json::Error) -> PipelineError {
     PipelineError::Internal(format!("serialisation failed: {err}"))
 }
 
-fn serialise(err: serde_json::Error) -> PipelineError {
-    PipelineError::Internal(format!("envelope serialisation failed: {err}"))
+/// The message for a failed envelope serialisation. It is the text of `PipelineError::Internal`.
+fn serialise(err: serde_json::Error) -> String {
+    format!("envelope serialisation failed: {err}")
 }

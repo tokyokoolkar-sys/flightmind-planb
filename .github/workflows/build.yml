@@ -138,7 +138,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $actual = @(cargo test --workspace --locked -- --list --ignored |
-            Where-Object { $_ -match ': test$' } | ForEach-Object { $_.Trim() } | Sort-Object -Unique)
+            Where-Object { $_ -match ': test$' } | ForEach-Object { ($_ -replace ': test$', '').Trim() } | Sort-Object -Unique)
           $expected = @(Get-Content -LiteralPath .github/baseline/ignored-tests.txt |
             ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' } | Sort-Object -Unique)
           if ($actual.Count -eq 0) { throw 'No ignored tests were listed; the list command did not work.' }

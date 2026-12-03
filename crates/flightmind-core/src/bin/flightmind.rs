@@ -14,6 +14,9 @@ const EXIT_INCOMPLETE: u8 = 3;
 /// Exit code for a run that completed while a byte budget refused some lines (ADR-001 addendum 8).
 const EXIT_BUDGET: u8 = 4;
 
+/// Largest default for `--threads`. A machine with more logical processors still uses this many.
+const DEFAULT_THREADS_MAX: usize = 16;
+
 /// FlightMind command-line interface.
 #[derive(Parser)]
 #[command(
@@ -53,6 +56,10 @@ enum Command {
         /// Also write the track index to this DuckDB file (feature index).
         #[arg(long)]
         index: Option<PathBuf>,
+        /// Worker threads that decode frames, 1 to 64. Default: logical processors, at most 16.
+        /// The outputs are the same for every value.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=64))]
+        threads: Option<u16>,
     },
     /// Sort only the frames from `--first-frame` to `--last-frame` of a recording into clean and
     /// quarantined outputs.
@@ -86,6 +93,10 @@ enum Command {
         /// Also write the track index to this DuckDB file (feature index).
         #[arg(long)]
         index: Option<PathBuf>,
+        /// Worker threads that decode frames, 1 to 64. Default: logical processors, at most 16.
+        /// The outputs are the same for every value.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=64))]
+        threads: Option<u16>,
     },
     /// Write every envelope of a recording to an NDJSON file, one JSON object per line.
     Decode {
@@ -135,6 +146,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             force,
             max_fault_bytes,
             max_envelope_bytes,
+            threads,
             index,
         } => {
             let opts = CleanOptions {
@@ -143,6 +155,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
                 envelopes,
                 max_fault_bytes,
                 max_envelope_bytes,
+                threads: threads.map(usize::from).unwrap_or_else(default_threads),
                 index,
             };
             let summary = run_clean(&input, &out, &opts)?;
@@ -166,6 +179,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
             force,
             max_fault_bytes,
             max_envelope_bytes,
+            threads,
             index,
         } => {
             let opts = CleanOptions {
@@ -174,6 +188,7 @@ fn execute(cli: Cli) -> Result<u8, PipelineError> {
                 envelopes,
                 max_fault_bytes,
                 max_envelope_bytes,
+                threads: threads.map(usize::from).unwrap_or_else(default_threads),
                 index,
             };
             let range = FrameRange {
@@ -255,6 +270,14 @@ fn budget_exit(summary: &RunSummary, envelopes: Option<&Path>) -> u8 {
         }
     }
     code
+}
+
+/// The default worker thread count: the logical processors, at most `DEFAULT_THREADS_MAX`.
+/// Uses 1 when the processor count cannot be read.
+fn default_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(DEFAULT_THREADS_MAX)
 }
 
 fn to_json<T: serde::Serialize>(value: &T) -> Result<String, PipelineError> {
