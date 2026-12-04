@@ -90,7 +90,7 @@ jobs:
     name: Windows build, tests, byte identity
     if: github.event_name != 'schedule'
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 180
     permissions:
       contents: read
     defaults:
@@ -156,6 +156,10 @@ jobs:
             throw 'The ignored tests differ from .github/baseline/ignored-tests.txt.'
           }
       - name: Release build (all three exes, core with all features)
+        env:
+          # The exes must run without the Visual C++ redistributable (MSVCP140.dll).
+          # Only this step is static, so the debug and test steps keep the cached build.
+          RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --workspace --release --all-features --locked
       - name: Byte identity, 10 MiB seed 7
         run: |

@@ -1,5 +1,0 @@
-# Windows release builds link the MSVC C and C++ runtime statically. Without this the
-# .exe files import MSVCP140.dll and VCRUNTIME140.dll, which a clean Windows 11 machine
-# may not have. The Windows system DLLs and the Universal CRT still load from the OS.
-[target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
